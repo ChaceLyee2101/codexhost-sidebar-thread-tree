@@ -32,7 +32,7 @@
 
 ## 安装
 
-需要 codexhost 0.24.0 或更高版本。交接连线需要 codexhost 0.27.0 或更高版本，这一版加入了上下文交接。安装一次，桌面端和网页端都生效。
+需要 codexhost 0.24.0 或更高版本。交接连线需要 codexhost 0.29.0 或更高版本，这一版开始向插件提供交接关系。安装一次，桌面端和网页端都生效。
 
 - **从插件市场安装。** 打开「市场」，找到「侧栏委派树」，安装后开启。
 - **用 GitHub 链接导入。** 点「导入插件 → GitHub 链接」，粘贴 `https://github.com/sduhantao-maker/codexhost-sidebar-thread-tree`。
@@ -45,7 +45,7 @@
 - **不会自行改动会话。** 会话的归属、执行、标题、置顶、归档和侧栏的排序都由你和 codexhost 决定，远程 Host 的行也不受影响。
 - **不动侧栏的原生行。** 插件从不移动或包裹侧栏自己的行。在桌面端，展开按钮叠在 Agent 图标上，插件画的行放在该行自己的列表项里。在网页端，挪到交接会话旁边的是网页那一行的副本，网页每次改动那一行，副本都会跟着重建，原来的行留在原处并被隐藏。隐藏行只通过插件标记完成。关闭插件后，侧栏立即恢复原样。
 - **使用侧栏自己的操作。** 插件画出的行会把置顶、重命名和归档交给该会话自己的原生行执行，效果与在原生行上操作完全一样。在桌面端，没有原生行的会话（比如在非项目文件夹里启动的，或在「展开显示」之后的），没有行菜单可交。这时它的 **…** 按钮和右键会先打开这个会话，再弹出标题栏里 Desktop 自己的「聊天操作」菜单，其中还有删除。菜单只在主界面已经显示这个会话后才弹出，不会误操作别的会话。
-- **数据留在本机。** 父子关系和实时状态由 codexhost 通过 Desktop 插件接口（`threads.watchTree`、`sidebar.observeRows`）提供。交接关系由插件的后台提供，后台只在本机读取两样东西，一是 codexhost 数据目录里的交接记录（`mapping-store/handoffs/handoffs.json`），二是侧栏没有显示的会话在 codexhost 本地会话列表（`/v1/thread/list`，只走本机回环地址）里的标题和状态。任何数据都不会离开本机。插件自己只在本机 Desktop 的本地存储里记住哪些树是展开的。
+- **数据留在本机，也不占后台进程。** 父子关系、交接关系和实时状态都由 codexhost 通过插件接口提供（桌面端和网页端都用 `threads.watchTree`，桌面端另用 `sidebar.observeRows`），有变化时 codexhost 会主动推送新的会话树。插件没有后台，也不读取 codexhost 的任何文件。任何数据都不会离开本机。插件自己只在本机 Desktop 的本地存储里记住哪些树是展开的。
 
 ## 反馈
 
@@ -59,7 +59,7 @@ npm run check     # 类型检查、测试和构建
 npm run package   # 生成 dist/sidebar-thread-tree.zip
 ```
 
-桌面端的 `desktop.js`、`desktop.css`，网页端的 `web/index.mjs`、`web/style.css` 和后台的 `backend/index.mjs` 都由 `src/` 构建，esbuild 设置与 codexhost 自己的 `tools/build-desktop-extension.mjs` 相同。构建结果提交在仓库里，codexhost 可以直接从仓库安装；CI 会检查它们与源码一致。提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md#参与贡献)。
+桌面端的 `desktop.js`、`desktop.css` 和网页端的 `web/index.mjs`、`web/style.css` 都由 `src/` 构建，esbuild 设置与 codexhost 自己的 `tools/build-desktop-extension.mjs` 相同。构建结果提交在仓库里，codexhost 可以直接从仓库安装；CI 会检查它们与源码一致。提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md#参与贡献)。
 
 发布新版本时，先提高 `manifest.json` 里的 `version`，运行 `npm run package`，再把安装包和 manifest 里列出的每张图片一起发布到 Release：
 

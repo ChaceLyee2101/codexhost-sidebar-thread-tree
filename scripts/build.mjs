@@ -1,7 +1,7 @@
 // Builds the extension with the esbuild settings of codexhost's own tools/build-desktop-extension.mjs
 // and writes every file the manifest declares next to it: desktop.js and desktop.css for Desktop,
-// web/index.mjs and web/style.css for Web, backend/index.mjs for the backend. With --zip it also
-// packs those files into dist/<id>.zip; the same files always give the same bytes.
+// web/index.mjs and web/style.css for Web. With --zip it also packs those files into
+// dist/<id>.zip; the same files always give the same bytes.
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,6 @@ const LIMITS = {
 };
 const DESKTOP = { script: "desktop.js", style: "desktop.css" };
 const WEB = { entry: "web/index.mjs", style: "web/style.css" };
-const BACKEND = { entry: "backend/index.mjs" };
 
 const manifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
 const bilingual = (text) => Boolean(text?.en?.trim() && text["zh-CN"]?.trim());
@@ -39,8 +38,9 @@ if (
   manifest.web.style !== WEB.style
 )
   throw new Error(`manifest.json must declare ${WEB.entry} and ${WEB.style} for Web`);
-if (manifest.backend?.apiVersion !== 1 || manifest.backend.entry !== BACKEND.entry)
-  throw new Error(`manifest.json must declare ${BACKEND.entry} for the backend`);
+// codexhost keeps a process running for every enabled extension with a backend; this one reads
+// all it needs from codexhost's own extension API.
+if (manifest.backend !== undefined) throw new Error("manifest.json must not declare a backend");
 if (
   !manifest.author?.trim() ||
   !bilingual(manifest.name) ||
@@ -70,18 +70,11 @@ const desktop = await bundle("src/index.ts", { platform: "browser", format: "iif
 // Desktop and the registry load the entry as the body of a strict function.
 new Script(`(function (define) {"use strict";\n${desktop.text}\n})`);
 const web = await bundle("src/web/index.ts", { platform: "browser", format: "esm" });
-const backend = await bundle("src/backend/index.ts", {
-  platform: "node",
-  format: "esm",
-  target: "node22",
-});
 await mkdir(path.join(root, "web"), { recursive: true });
-await mkdir(path.join(root, "backend"), { recursive: true });
 await writeFile(path.join(root, DESKTOP.script), desktop.contents);
 await copyFile(path.join(root, "src", "desktop.css"), path.join(root, DESKTOP.style));
 await writeFile(path.join(root, WEB.entry), web.contents);
 await copyFile(path.join(root, "src", "web", "web.css"), path.join(root, WEB.style));
-await writeFile(path.join(root, BACKEND.entry), backend.contents);
 
 const files = [];
 const add = async (name, limit) => {
@@ -91,7 +84,7 @@ const add = async (name, limit) => {
   return bytes;
 };
 await add("manifest.json", LIMITS["manifest.json"]);
-for (const name of [DESKTOP.script, WEB.entry, BACKEND.entry]) await add(name, LIMITS.script);
+for (const name of [DESKTOP.script, WEB.entry]) await add(name, LIMITS.script);
 for (const name of [DESKTOP.style, WEB.style]) await add(name, LIMITS.style);
 await add("LICENSE", LIMITS.license);
 const images = [

@@ -1,50 +1,41 @@
 (() => {
   // src/handoff.ts
   var EMPTY_HANDOFFS = { links: [], threads: {} };
-  var HANDOFFS_METHOD = "handoffs";
   var MAX_HANDOFF_CHAIN = 16;
-  var MAX_DESCRIBED_THREADS = 64;
-  var HANDOFF_POLL_MS = 15e3;
   function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
   function nonEmpty(value, max = 512) {
     return typeof value === "string" && value.trim().length > 0 && value.length <= max ? value : void 0;
   }
-  var STATUSES = /* @__PURE__ */ new Set(["running", "waiting", "idle", "unknown"]);
-  function parseHandoffSnapshot(value) {
-    if (!isRecord(value)) return EMPTY_HANDOFFS;
+  function handoffsOfTree(tree) {
+    const handoffs = tree?.handoffs;
+    if (!tree || !isRecord(handoffs)) return EMPTY_HANDOFFS;
     const links = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const entry of Array.isArray(value.links) ? value.links : []) {
-      if (!isRecord(entry)) continue;
-      const target = nonEmpty(entry.target, 256);
-      const source = nonEmpty(entry.source, 256);
-      if (!target || !source || target === source || seen.has(target)) continue;
-      seen.add(target);
-      const at = typeof entry.at === "number" && Number.isFinite(entry.at) ? entry.at : 0;
-      links.push({ target, source, at });
+    for (const target of Object.keys(handoffs).sort()) {
+      const entry = handoffs[target];
+      if (!nonEmpty(target, 256) || !isRecord(entry)) continue;
+      const source = nonEmpty(entry.sourceThreadId, 256);
+      if (!source || source === target) continue;
+      const at = entry.createdAtMs;
+      links.push({ target, source, at: typeof at === "number" && Number.isFinite(at) ? at : 0 });
     }
     const threads = {};
-    if (isRecord(value.threads)) {
-      for (const [threadId, entry] of Object.entries(value.threads)) {
-        if (!isRecord(entry) || !nonEmpty(threadId, 256)) continue;
-        const info = {};
-        const title = nonEmpty(entry.title, 4096);
-        const agent = nonEmpty(entry.agent, 128);
-        if (title) info.title = title;
-        if (agent) info.agent = agent;
-        if (typeof entry.status === "string" && STATUSES.has(entry.status))
-          info.status = entry.status;
-        if (typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt))
-          info.updatedAt = entry.updatedAt;
-        threads[threadId] = info;
-      }
+    const nodes = tree.nodes;
+    for (const threadId of [...handoffMembers(links)].sort()) {
+      const node = isRecord(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
+      if (!isRecord(node)) continue;
+      const info = {};
+      const title = nonEmpty(node.title, 4096);
+      const agent = nonEmpty(node.harnessId, 128);
+      if (title) info.title = title;
+      if (agent) info.agent = agent;
+      if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+        info.updatedAt = node.updatedAtMs;
+      if (node.archived === true) info.archived = true;
+      threads[threadId] = info;
     }
-    return { links, threads };
-  }
-  function sameHandoffs(left, right) {
-    return JSON.stringify(left) === JSON.stringify(right);
+    return links.length === 0 ? EMPTY_HANDOFFS : { links, threads };
   }
   function handoffMembers(links) {
     const members = /* @__PURE__ */ new Set();
@@ -91,81 +82,6 @@
     }
     return chains;
   }
-  var RETRY_FIRST_MS = 1e3;
-  var HandoffSource = class {
-    constructor(options) {
-      this.options = options;
-    }
-    options;
-    snapshot = EMPTY_HANDOFFS;
-    #wanted = [];
-    #asked = null;
-    #running = false;
-    #again = false;
-    #retryMs = 0;
-    #retryTimer;
-    #pollTimer;
-    #disposed = false;
-    start() {
-      this.refresh();
-      this.#pollTimer = this.options.timers.setInterval(() => {
-        if (this.options.visible()) this.refresh();
-      }, HANDOFF_POLL_MS);
-    }
-    /** The Threads the surface cannot show without the backend's description. */
-    want(threadIds) {
-      const wanted = [...new Set(threadIds)].sort().slice(0, MAX_DESCRIBED_THREADS);
-      this.#wanted = wanted;
-      if (wanted.join("\0") !== this.#asked) this.refresh();
-    }
-    refresh() {
-      if (this.#disposed) return;
-      if (this.#running) {
-        this.#again = true;
-        return;
-      }
-      if (this.#retryTimer !== void 0) {
-        this.options.timers.clearTimeout(this.#retryTimer);
-        this.#retryTimer = void 0;
-      }
-      this.#running = true;
-      const describe = this.#wanted;
-      this.#asked = describe.join("\0");
-      void this.options.invoke(HANDOFFS_METHOD, { describe }).then(
-        (value) => {
-          this.#retryMs = 0;
-          if (this.#disposed) return;
-          const next = parseHandoffSnapshot(value);
-          if (sameHandoffs(next, this.snapshot)) return;
-          this.snapshot = next;
-          this.options.onChange();
-        },
-        () => {
-          if (this.#disposed) return;
-          this.#retryMs = Math.min(
-            HANDOFF_POLL_MS,
-            this.#retryMs === 0 ? RETRY_FIRST_MS : this.#retryMs * 2
-          );
-          this.#retryTimer = this.options.timers.setTimeout(() => {
-            this.#retryTimer = void 0;
-            this.refresh();
-          }, this.#retryMs);
-        }
-      ).finally(() => {
-        this.#running = false;
-        if (!this.#again) return;
-        this.#again = false;
-        this.refresh();
-      });
-    }
-    dispose() {
-      this.#disposed = true;
-      if (this.#pollTimer !== void 0) this.options.timers.clearInterval(this.#pollTimer);
-      if (this.#retryTimer !== void 0) this.options.timers.clearTimeout(this.#retryTimer);
-      this.#pollTimer = void 0;
-      this.#retryTimer = void 0;
-    }
-  };
   var RAIL_ELBOW_PX = 10.5;
   var RAIL_GAP_PX = 6;
   var RAIL_MIN_GAP_PX = 3;
@@ -1532,10 +1448,6 @@
     if (status === "unknown") return "unknown";
     return "idle";
   }
-  function backendOf(api) {
-    const backend = api.backend;
-    return backend && typeof backend.invoke === "function" ? backend : null;
-  }
   function defaultIsRowListVisible(row) {
     const list = row.closest('[role="listitem"]')?.parentElement;
     if (!list) return false;
@@ -1582,6 +1494,7 @@
     let disposed = false;
     let observedRows = [];
     let snapshot;
+    let handoffLinks = [];
     const expanded = readExpanded(storage);
     let expandedForThreadId = null;
     let applyScheduled = false;
@@ -1589,16 +1502,6 @@
     const listIds = /* @__PURE__ */ new WeakMap();
     let nextListId = 0;
     let lastTouchedRows = /* @__PURE__ */ new Set();
-    const backend = backendOf(api);
-    const handoffSource = backend ? new HandoffSource({
-      invoke: (method, params) => backend.invoke(method, params),
-      onChange: () => {
-        scheduleApply();
-      },
-      visible: () => root.visibilityState !== "hidden",
-      timers: view
-    }) : null;
-    let rowThreadIds = null;
     const saveExpanded = () => {
       try {
         storage?.setItem(
@@ -1785,26 +1688,12 @@
           order: 0
         });
       }
-      const handoffs = handoffSource?.snapshot;
-      const handoffInfo = (threadId) => handoffs && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
-      const members = handoffMembers(handoffs?.links ?? []);
-      handoffSource?.want([...members].filter((threadId) => !Object.hasOwn(nodes, threadId)));
-      for (const threadId of members) {
-        if (threads.has(threadId)) continue;
-        const info = handoffInfo(threadId);
-        if (!info && !rows.has(threadId)) continue;
-        threads.set(threadId, {
-          status: mapTreeStatus(info?.status ?? "idle"),
-          archived: false,
-          order: 0
-        });
-      }
       const plans = planSidebarThreadTree({
         parents,
         threads,
         rows: planned,
         expanded: (threadId) => expanded.has(threadId),
-        handoffs: handoffs?.links ?? []
+        handoffs: handoffLinks
       });
       const broken = /* @__PURE__ */ new Set();
       for (const row of planned) {
@@ -1828,11 +1717,10 @@
       const nativeAgent = (threadId) => rows.get(threadId)?.[0]?.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`)?.getAttribute(AGENT_ICON_ATTRIBUTE)?.trim() || void 0;
       const display = (threadId) => {
         const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
-        const info = handoffInfo(threadId);
-        const harnessId = node?.harnessId ?? nativeAgent(threadId) ?? info?.agent ?? "codex";
+        const harnessId = node?.harnessId ?? nativeAgent(threadId) ?? "codex";
         const harness = harnessInfo(harnessId);
         return {
-          title: nativeTitle(threadId) ?? (node?.title?.trim() || void 0) ?? (info?.title?.trim() || void 0) ?? harness.name,
+          title: nativeTitle(threadId) ?? (node?.title?.trim() || void 0) ?? harness.name,
           agent: harnessId,
           harness,
           current: threadId === current
@@ -1930,40 +1818,24 @@
       if (disposed) return;
       disposed = true;
       cancelScheduledApply();
-      handoffSource?.dispose();
       observer?.disconnect();
       clearSidebarThreadTree(api, root);
       lastTouchedRows.clear();
     };
     api.track(() => {
       cancelScheduledApply();
-      handoffSource?.dispose();
       observer?.disconnect();
       cancelSidebarThreadTreeMotion();
     });
     api.sidebar.observeRows((current) => {
       observedRows = current;
-      const ids = /* @__PURE__ */ new Set();
-      for (const row of current) if (row.isLocal && row.threadId) ids.add(row.threadId);
-      const seen = rowThreadIds;
-      rowThreadIds = ids;
-      if (seen && [...ids].some((threadId) => !seen.has(threadId))) handoffSource?.refresh();
       apply();
     });
     api.threads.watchTree((current) => {
       snapshot = current;
+      handoffLinks = handoffsOfTree(current).links;
       apply();
     });
-    if (handoffSource) {
-      handoffSource.start();
-      root.addEventListener(
-        "visibilitychange",
-        () => {
-          if (root.visibilityState === "visible") handoffSource.refresh();
-        },
-        { signal: api.signal }
-      );
-    }
     return cleanup;
   }
 

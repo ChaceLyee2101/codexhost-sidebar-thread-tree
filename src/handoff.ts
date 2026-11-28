@@ -2,9 +2,12 @@
  * Context handoffs, shared by Desktop and Web.
  *
  * codexhost can hand a conversation's context to another agent: a new Thread then continues the
- * old one. The backend reads those links from codexhost; here they become chains of Threads that
- * the sidebar keeps next to each other, at their own level, joined by a rail on their side.
+ * old one. codexhost 0.29.0 and later report those links in the Thread tree that both surfaces
+ * already watch (`api.threads.watchTree`), with both Threads of every link among the tree's
+ * nodes. Here they become chains of Threads that the sidebar keeps next to each other, at their
+ * own level, joined by a rail on their side.
  */
+import type { ThreadTreeSnapshot } from "@codexhost/shared-contracts";
 
 /** `target` continues `source` with another agent. */
 export interface HandoffLink {
@@ -14,16 +17,15 @@ export interface HandoffLink {
   at: number;
 }
 
-export type HandoffThreadStatus = "running" | "waiting" | "idle" | "unknown";
-
-/** What the backend knows of a Thread of a handoff that the sidebar does not show itself. */
+/** What the Thread tree says of a Thread of a handoff, for a row drawn for it. */
 export interface HandoffThreadInfo {
   title?: string;
   /** The Thread's agent (Harness ID). */
   agent?: string;
-  status?: HandoffThreadStatus;
   /** Last activity, in ms since the epoch. */
   updatedAt?: number;
+  /** The user archived the Thread. */
+  archived?: true;
 }
 
 export interface HandoffSnapshot {
@@ -33,14 +35,8 @@ export interface HandoffSnapshot {
 
 export const EMPTY_HANDOFFS: HandoffSnapshot = { links: [], threads: {} };
 
-/** The backend method both surfaces call. */
-export const HANDOFFS_METHOD = "handoffs";
 /** At most this many Threads are joined in one chain; longer chains keep their newest Threads. */
 export const MAX_HANDOFF_CHAIN = 16;
-/** At most this many Threads are described in one call. */
-export const MAX_DESCRIBED_THREADS = 64;
-/** How often both surfaces ask again; the backend answers from a cache in between. */
-export const HANDOFF_POLL_MS = 15_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -52,44 +48,44 @@ function nonEmpty(value: unknown, max = 512): string | undefined {
     : undefined;
 }
 
-const STATUSES: ReadonlySet<string> = new Set(["running", "waiting", "idle", "unknown"]);
-
-/** Reads the backend's answer, keeping only well-formed entries. */
-export function parseHandoffSnapshot(value: unknown): HandoffSnapshot {
-  if (!isRecord(value)) return EMPTY_HANDOFFS;
+/**
+ * The handoffs of a Thread tree and what the tree says of their Threads, keeping only well-formed
+ * entries. A tree from codexhost before 0.29.0 has no handoffs. The result lists links and
+ * Threads in a fixed order, so the same handoffs always compare equal.
+ */
+export function handoffsOfTree(tree: ThreadTreeSnapshot | undefined): HandoffSnapshot {
+  const handoffs: unknown = tree?.handoffs;
+  if (!tree || !isRecord(handoffs)) return EMPTY_HANDOFFS;
   const links: HandoffLink[] = [];
-  const seen = new Set<string>();
-  for (const entry of Array.isArray(value.links) ? value.links : []) {
-    if (!isRecord(entry)) continue;
-    const target = nonEmpty(entry.target, 256);
-    const source = nonEmpty(entry.source, 256);
-    if (!target || !source || target === source || seen.has(target)) continue;
-    seen.add(target);
-    const at = typeof entry.at === "number" && Number.isFinite(entry.at) ? entry.at : 0;
-    links.push({ target, source, at });
+  for (const target of Object.keys(handoffs).sort()) {
+    const entry = handoffs[target];
+    if (!nonEmpty(target, 256) || !isRecord(entry)) continue;
+    const source = nonEmpty(entry.sourceThreadId, 256);
+    if (!source || source === target) continue;
+    const at = entry.createdAtMs;
+    links.push({ target, source, at: typeof at === "number" && Number.isFinite(at) ? at : 0 });
   }
   const threads: Record<string, HandoffThreadInfo> = {};
-  if (isRecord(value.threads)) {
-    for (const [threadId, entry] of Object.entries(value.threads)) {
-      if (!isRecord(entry) || !nonEmpty(threadId, 256)) continue;
-      const info: HandoffThreadInfo = {};
-      const title = nonEmpty(entry.title, 4096);
-      const agent = nonEmpty(entry.agent, 128);
-      if (title) info.title = title;
-      if (agent) info.agent = agent;
-      if (typeof entry.status === "string" && STATUSES.has(entry.status))
-        info.status = entry.status as HandoffThreadStatus;
-      if (typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt))
-        info.updatedAt = entry.updatedAt;
-      threads[threadId] = info;
-    }
+  const nodes: unknown = tree.nodes;
+  for (const threadId of [...handoffMembers(links)].sort()) {
+    const node = isRecord(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
+    if (!isRecord(node)) continue;
+    const info: HandoffThreadInfo = {};
+    const title = nonEmpty(node.title, 4096);
+    const agent = nonEmpty(node.harnessId, 128);
+    if (title) info.title = title;
+    if (agent) info.agent = agent;
+    if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+      info.updatedAt = node.updatedAtMs;
+    if (node.archived === true) info.archived = true;
+    threads[threadId] = info;
   }
-  return { links, threads };
+  return links.length === 0 ? EMPTY_HANDOFFS : { links, threads };
 }
 
 /** Whether two snapshots say the same. */
 export function sameHandoffs(left: HandoffSnapshot, right: HandoffSnapshot): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 /** The Threads a link touches. */
@@ -152,106 +148,6 @@ export function handoffChains(
     chains.push(members.slice(0, MAX_HANDOFF_CHAIN));
   }
   return chains;
-}
-
-/** The first retry after a failed call; each failure doubles it, up to the poll interval. */
-const RETRY_FIRST_MS = 1_000;
-
-export interface HandoffSourceOptions {
-  /** `api.backend.invoke` of Desktop or Web. */
-  invoke(method: string, params: { describe: string[] }): Promise<unknown>;
-  /** Called after the snapshot changed. */
-  onChange(): void;
-  /** Whether the sidebar is on screen; polling pauses while it is not. */
-  visible(): boolean;
-  timers: Pick<Window, "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval">;
-}
-
-/**
- * The handoffs the backend reports, asked for at start, on every poll while the sidebar is on
- * screen, when the surface asks (`refresh`), and when the Threads it wants described change. One
- * call runs at a time; a failed call is retried soon, then less and less often.
- */
-export class HandoffSource {
-  snapshot: HandoffSnapshot = EMPTY_HANDOFFS;
-  #wanted: string[] = [];
-  #asked: string | null = null;
-  #running = false;
-  #again = false;
-  #retryMs = 0;
-  #retryTimer: number | undefined;
-  #pollTimer: number | undefined;
-  #disposed = false;
-
-  constructor(private readonly options: HandoffSourceOptions) {}
-
-  start(): void {
-    this.refresh();
-    this.#pollTimer = this.options.timers.setInterval(() => {
-      if (this.options.visible()) this.refresh();
-    }, HANDOFF_POLL_MS);
-  }
-
-  /** The Threads the surface cannot show without the backend's description. */
-  want(threadIds: Iterable<string>): void {
-    const wanted = [...new Set(threadIds)].sort().slice(0, MAX_DESCRIBED_THREADS);
-    this.#wanted = wanted;
-    if (wanted.join("\u0000") !== this.#asked) this.refresh();
-  }
-
-  refresh(): void {
-    if (this.#disposed) return;
-    if (this.#running) {
-      this.#again = true;
-      return;
-    }
-    if (this.#retryTimer !== undefined) {
-      this.options.timers.clearTimeout(this.#retryTimer);
-      this.#retryTimer = undefined;
-    }
-    this.#running = true;
-    const describe = this.#wanted;
-    this.#asked = describe.join("\u0000");
-    void this.options
-      .invoke(HANDOFFS_METHOD, { describe })
-      .then(
-        (value) => {
-          this.#retryMs = 0;
-          if (this.#disposed) return;
-          const next = parseHandoffSnapshot(value);
-          if (sameHandoffs(next, this.snapshot)) return;
-          this.snapshot = next;
-          this.options.onChange();
-        },
-        () => {
-          // The backend may still be starting: ask again soon, then less often. The sidebar keeps
-          // the handoffs it knew meanwhile.
-          if (this.#disposed) return;
-          this.#retryMs = Math.min(
-            HANDOFF_POLL_MS,
-            this.#retryMs === 0 ? RETRY_FIRST_MS : this.#retryMs * 2,
-          );
-          this.#retryTimer = this.options.timers.setTimeout(() => {
-            this.#retryTimer = undefined;
-            this.refresh();
-          }, this.#retryMs);
-        },
-      )
-      .finally(() => {
-        this.#running = false;
-        if (!this.#again) return;
-        this.#again = false;
-        this.refresh();
-      });
-  }
-
-  dispose(): void {
-    this.#disposed = true;
-    if (this.#pollTimer !== undefined) this.options.timers.clearInterval(this.#pollTimer);
-    if (this.#retryTimer !== undefined) this.options.timers.clearTimeout(this.#retryTimer);
-    this.#pollTimer = undefined;
-    this.#retryTimer = undefined;
-  }
 }
 
 /** The tree guides' elbow: 10.5px wide, ending 6px before the icon it points at. */

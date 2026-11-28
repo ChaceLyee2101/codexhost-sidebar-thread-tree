@@ -15,7 +15,7 @@ npm run package   # dist/sidebar-thread-tree.zip
 ```
 
 - `src/` holds the extension and `test/` its tests.
-- `desktop.js`, `desktop.css`, `web/index.mjs`, `web/style.css` and `backend/index.mjs` are built from `src/`. Commit them with your change; CI checks that they match the source.
+- `desktop.js`, `desktop.css`, `web/index.mjs` and `web/style.css` are built from `src/`. Commit them with your change; CI checks that they match the source.
 - `contracts/shared-contracts.ts` is copied from codexhost. Change it only when codexhost's extension APIs change.
 
 ## Try it in codexhost
@@ -26,7 +26,7 @@ Run `npm run package`, then import `dist/sidebar-thread-tree.zip` through **Impo
 
 - Never change a Thread on its own. Pin, rename and archive the user asks for go through the Thread's own row. A Desktop Thread without one gets Desktop's own **Chat actions** menu of the open Thread instead, opened only once the main view shows that Thread.
 - Leave the sidebar's own rows in place: add nodes with `api.dom.mount` and hide rows only with `api.dom.mark`, so turning the extension off restores the sidebar.
-- The backend only reads: codexhost's handoff record and codexhost's local API on loopback. Make no other network requests, and do not use `eval`, `new Function` or `child_process`. The marketplace rejects packages that do.
+- Read everything from codexhost's extension API. The extension has no backend, so codexhost starts no process for it; `npm run build` refuses a manifest that declares one. Do not read codexhost's files, make no network requests, and do not use `eval` or `new Function`. The marketplace rejects packages that do.
 - Check light and dark themes, and keep motion off under Reduce Motion.
 
 ## Open a pull request
@@ -57,7 +57,7 @@ npm run package   # 生成 dist/sidebar-thread-tree.zip
 ```
 
 - `src/` 是插件源码，`test/` 是对应的测试。
-- `desktop.js`、`desktop.css`、`web/index.mjs`、`web/style.css` 和 `backend/index.mjs` 由 `src/` 构建而来，请随改动一起提交；CI 会检查它们与源码一致。
+- `desktop.js`、`desktop.css`、`web/index.mjs` 和 `web/style.css` 由 `src/` 构建而来，请随改动一起提交；CI 会检查它们与源码一致。
 - `contracts/shared-contracts.ts` 摘自 codexhost，只在 codexhost 的插件接口变化时修改。
 
 ## 在 codexhost 中试用
@@ -68,7 +68,7 @@ npm run package   # 生成 dist/sidebar-thread-tree.zip
 
 - 插件不自行改动任何会话。用户要求的置顶、重命名和归档，都交给该会话自己的原生行执行。桌面端没有原生行的会话，改用 Desktop 为当前会话提供的「聊天操作」菜单，并且只在主界面已经显示这个会话后才弹出。
 - 不动侧栏的原生行。新节点用 `api.dom.mount` 添加，隐藏行只用 `api.dom.mark`，这样关闭插件就能恢复原样。
-- 后台只读取 codexhost 的交接记录，以及本机回环地址上的 codexhost 本地接口。除此之外不发起网络请求，不使用 `eval`、`new Function` 或 `child_process`，插件市场会拒收这类安装包。
+- 所需数据一律通过 codexhost 的插件接口读取。插件没有后台，codexhost 不必为它启动任何进程；manifest 一旦声明后台，`npm run build` 会直接报错。不读取 codexhost 的文件，不发起网络请求，不使用 `eval` 或 `new Function`，插件市场会拒收这类安装包。
 - 浅色和深色主题都要检查，开启“减少动态效果”时不播放动效。
 
 ## 提交 PR

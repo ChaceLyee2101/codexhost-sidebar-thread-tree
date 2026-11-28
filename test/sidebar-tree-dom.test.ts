@@ -42,10 +42,7 @@ afterEach(() => {
   window.localStorage.removeItem(SIDEBAR_THREAD_TREE_EXPANDED_KEY);
 });
 
-function createHarness(
-  options: SidebarThreadTreeOptions = {},
-  backend?: { invoke(method: string, params?: unknown): Promise<unknown> },
-) {
+function createHarness(options: SidebarThreadTreeOptions = {}) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
   const mounted = new Set<Element>();
@@ -54,8 +51,7 @@ function createHarness(
   let onTree: ((snapshot: ThreadTreeSnapshot) => void) | undefined;
   const openThread = vi.fn(async (_threadId: string): Promise<void> => undefined);
 
-  const api: DesktopExtensionApiV1 & { backend?: typeof backend } = {
-    ...(backend ? { backend } : {}),
+  const api: DesktopExtensionApiV1 = {
     id: "sidebar-thread-tree",
     apiVersion: 1,
     signal: abort.signal,
@@ -133,6 +129,8 @@ function createHarness(
       revision: number;
       truncated: boolean;
       parents: Record<string, string>;
+      /** codexhost 0.29.0 and later: by target Thread. */
+      handoffs?: Record<string, { sourceThreadId: string; createdAtMs: number }>;
       nodes: Record<string, ThreadTreeNode>;
     }) {
       onTree?.(threadTreeSnapshotSchema.parse(tree));
@@ -770,13 +768,12 @@ describe("context handoffs on Desktop", () => {
     return list;
   }
 
+  /** `claude` continues `codex`, as codexhost reports it in the Thread tree. */
+  const HANDOFF = { claude: { sourceThreadId: "codex", createdAtMs: 5 } };
+
   it("keeps the Thread that received context on its row and the older one right after it, joined by the rail", async () => {
     document.documentElement.lang = "zh-CN";
-    const invoke = vi.fn(async () => ({
-      links: [{ target: "claude", source: "codex", at: 5 }],
-      threads: { codex: { title: "评估第三方支付 SDK", agent: "codex", status: "idle" } },
-    }));
-    const harness = createHarness({}, { invoke });
+    const harness = createHarness();
     const list = sidebar();
     const claude = makeListRow(list, "claude", "评估第三方支付 SDK", {
       agentIcon: "claude-code",
@@ -784,13 +781,18 @@ describe("context handoffs on Desktop", () => {
     const other = makeListRow(list, "other", "整理支付接入文档", { agentIcon: "claude-code" });
     const codex = makeListRow(list, "codex", "评估第三方支付 SDK", { agentIcon: "codex" });
     harness.setRows([claude.row, other.row, codex.row]);
-    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: {},
+      handoffs: HANDOFF,
+      nodes: {
+        claude: makeNode(CLAUDE, "idle", "评估第三方支付 SDK"),
+        codex: makeNode(CODEX, "idle", "评估第三方支付 SDK"),
+      },
+    });
     await settle();
 
-    expect(invoke).toHaveBeenCalledWith(
-      "handoffs",
-      expect.objectContaining({ describe: expect.any(Array) }),
-    );
     const group = claude.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]");
     expect(group).not.toBeNull();
     // Without a tree of its own, the group starts the rail at the native row's icon.
@@ -811,16 +813,21 @@ describe("context handoffs on Desktop", () => {
   });
 
   it("draws the whole group in place of the older Thread's row when that sorts first", async () => {
-    const invoke = vi.fn(async () => ({
-      links: [{ target: "claude", source: "codex", at: 5 }],
-      threads: {},
-    }));
-    const harness = createHarness({}, { invoke });
+    const harness = createHarness();
     const list = sidebar();
     const codex = makeListRow(list, "codex", "Plan the run", { agentIcon: "codex" });
     const claude = makeListRow(list, "claude", "Plan the run", { agentIcon: "claude-code" });
     harness.setRows([codex.row, claude.row]);
-    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: {},
+      handoffs: HANDOFF,
+      nodes: {
+        claude: makeNode(CLAUDE, "idle", "Plan the run"),
+        codex: makeNode(CODEX, "idle", "Plan the run"),
+      },
+    });
     await settle();
 
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
@@ -841,14 +848,8 @@ describe("context handoffs on Desktop", () => {
     expect(claude.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
   });
 
-  it("follows a delegation tree of the first Thread and draws a Thread Desktop does not list from the backend", async () => {
-    const invoke = vi.fn(async (_method: string, params?: unknown) => ({
-      links: [{ target: "claude", source: "codex", at: 5 }],
-      threads: (params as { describe?: string[] } | undefined)?.describe?.includes("codex")
-        ? { codex: { title: "Old plan", agent: "codex", status: "running" } }
-        : {},
-    }));
-    const harness = createHarness({}, { invoke });
+  it("follows a delegation tree of the first Thread and draws a Thread Desktop does not list from the Thread tree", async () => {
+    const harness = createHarness();
     const list = sidebar();
     const claude = makeListRow(list, "claude", "New plan", { agentIcon: "claude-code" });
     const child = makeListRow(list, "child", "Sub task", { agentIcon: "codex" });
@@ -857,14 +858,15 @@ describe("context handoffs on Desktop", () => {
       revision: 1,
       truncated: false,
       parents: { child: "claude" },
+      handoffs: HANDOFF,
       nodes: {
         claude: makeNode(CLAUDE, "idle", "New plan"),
         child: makeNode(CODEX, "running", "Sub task"),
+        codex: makeNode(CODEX, "running", "Old plan"),
       },
     });
     await settle();
 
-    expect(invoke).toHaveBeenLastCalledWith("handoffs", { describe: ["codex"] });
     // The first Thread's own tree comes first and starts the rail; the older Thread follows.
     const summary = claude.item.querySelector<HTMLElement>(
       `[${SIDEBAR_TREE_SUMMARY_ATTRIBUTE}="claude"]`,
@@ -882,5 +884,41 @@ describe("context handoffs on Desktop", () => {
 
     harness.dispose();
     expect(claude.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+  });
+
+  it("follows the trees codexhost pushes: none before 0.29.0, a new handoff, then an archived Thread", async () => {
+    const harness = createHarness();
+    const list = sidebar();
+    const claude = makeListRow(list, "claude", "New plan", { agentIcon: "claude-code" });
+    const codex = makeListRow(list, "codex", "Old plan", { agentIcon: "codex" });
+    harness.setRows([claude.row, codex.row]);
+    const nodes = {
+      claude: makeNode(CLAUDE, "idle", "New plan"),
+      codex: makeNode(CODEX, "idle", "Old plan"),
+    };
+    const groupOf = () => claude.item.querySelector("[data-codexhost-sidebar-tree-handoff]");
+
+    // A tree from codexhost before 0.29.0 carries no handoffs: the rows stay as they are.
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes });
+    await settle();
+    expect(groupOf()).toBeNull();
+    expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+    harness.setTree({ revision: 2, truncated: false, parents: {}, handoffs: HANDOFF, nodes });
+    await settle();
+    expect(groupOf()).not.toBeNull();
+    expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Archiving the older Thread leaves the newer one on its own.
+    harness.setTree({
+      revision: 3,
+      truncated: false,
+      parents: {},
+      handoffs: HANDOFF,
+      nodes: { ...nodes, codex: { ...nodes.codex, archived: true } },
+    });
+    await settle();
+    expect(groupOf()).toBeNull();
+    expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   });
 });

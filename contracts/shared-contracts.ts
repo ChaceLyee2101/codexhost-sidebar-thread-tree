@@ -1,8 +1,8 @@
 /**
  * The part of codexhost's `@codexhost/shared-contracts` this extension is built against: the
- * Desktop extension API v1 and the Thread tree it reads, the Web extension API and the backend
- * context. Copied from BytePioneer-AI/codex-host (`packages/shared-contracts`, LGPL-3.0-only) so
- * the extension builds on its own.
+ * Desktop extension API v1 and the Thread tree it reads, and the Web extension API. Copied from
+ * BytePioneer-AI/codex-host (`packages/shared-contracts`, LGPL-3.0-only) so the extension builds
+ * on its own.
  *
  * The bundle uses only the types. The tests use the schemas to check their fixtures.
  */
@@ -23,11 +23,19 @@ export const THREAD_TREE_MAX_NODES = 5000;
 export const threadTreeStatusSchema = z.enum(["running", "waiting", "idle", "unknown"]);
 export type ThreadTreeStatus = z.infer<typeof threadTreeStatusSchema>;
 
+/** The Thread that a context handoff's target continues (codexhost 0.29.0 and later). */
+export const threadTreeHandoffSchema = z.strictObject({
+  sourceThreadId: hostThreadIdSchema,
+  createdAtMs: z.number().int().nonnegative(),
+});
+export type ThreadTreeHandoff = z.infer<typeof threadTreeHandoffSchema>;
+
 export const threadTreeNodeSchema = z.strictObject({
   harnessId: harnessIdSchema,
   title: z.string().optional(),
   status: threadTreeStatusSchema,
   archived: z.boolean(),
+  updatedAtMs: z.number().int().nonnegative().optional(),
 });
 export type ThreadTreeNode = z.infer<typeof threadTreeNodeSchema>;
 
@@ -35,6 +43,8 @@ export const threadTreeSnapshotSchema = z
   .strictObject({
     revision: z.int().nonnegative(),
     parents: z.record(hostThreadIdSchema, hostThreadIdSchema),
+    /** By target Thread. Both ends of every handoff are in `nodes`. */
+    handoffs: z.record(hostThreadIdSchema, threadTreeHandoffSchema).optional(),
     nodes: z.record(hostThreadIdSchema, threadTreeNodeSchema),
     truncated: z.boolean(),
   })
@@ -43,9 +53,13 @@ export const threadTreeSnapshotSchema = z
     "Too many Thread tree nodes",
   )
   .refine(
-    ({ parents, nodes }) =>
+    ({ parents, handoffs, nodes }) =>
       Object.entries(parents).every(
         ([child, parent]) => Object.hasOwn(nodes, child) && Object.hasOwn(nodes, parent),
+      ) &&
+      Object.entries(handoffs ?? {}).every(
+        ([target, { sourceThreadId }]) =>
+          Object.hasOwn(nodes, target) && Object.hasOwn(nodes, sourceThreadId),
       ),
     "Missing Thread tree node",
   );
@@ -88,24 +102,10 @@ export interface DesktopExtensionDefinitionV1 {
 }
 export type DesktopExtensionDefine = (definition: DesktopExtensionDefinitionV1) => void;
 
-export type JsonValue =
-  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-export type JsonObject = { [key: string]: JsonValue };
-
-/** `backend.invoke`, which Desktop and Web offer to an extension that declares a backend. */
-export interface HostExtensionBackendApi {
-  invoke(method: string, params?: JsonValue): Promise<JsonValue>;
-}
-
 /**
- * What Desktop hands an extension at run time, beyond `DesktopExtensionApiV1`
- * (`packages/renderer-extension/src/desktop-extension-api.ts`). Only the part this extension uses.
+ * `packages/shared-contracts/src/web-native-extensions.ts`: the API of a Web extension. Only the
+ * part this extension uses; `threads`, `navigate` and `harnesses` arrived in codexhost 0.29.0.
  */
-export interface DesktopExtensionRuntimeApiV1 extends DesktopExtensionApiV1 {
-  readonly backend: HostExtensionBackendApi;
-}
-
-/** `packages/shared-contracts/src/web-native-extensions.ts`: the API of a Web extension. */
 export const WEB_EXTENSION_REGIONS = ["app", "topbar", "sidebar", "conversation"] as const;
 export type WebExtensionRegion = (typeof WEB_EXTENSION_REGIONS)[number];
 export type WebExtensionMount = { container: HTMLElement; dispose: () => void };
@@ -122,16 +122,17 @@ export interface WebExtensionApi {
     mark(target: Element, name: string): void;
     unmark(target: Element, name: string): void;
   };
+  threads?: {
+    /** Subscribe to read-only delegation and context handoff relationships across local Threads. */
+    watchTree(callback: (tree: ThreadTreeSnapshot) => void): () => void;
+  };
+  navigate?: {
+    /** Navigate CH Web to a local or known Thread, loading its summary if needed. */
+    openThread(threadId: string): Promise<void>;
+  };
+  harnesses?: {
+    /** Describe a known Harness's display name and icon URL for UI rendering. */
+    describe(harnessId: string): { name: string; icon?: string } | undefined;
+  };
   track(dispose: () => void | Promise<void>): void;
-  backend: HostExtensionBackendApi;
-}
-
-/** `packages/shared-contracts/src/desktop-extensions.ts`: what a backend's `activate(ctx)` gets. */
-export interface HostExtensionBackendContext {
-  readonly extensionId: string;
-  readonly extensionDir: string;
-  readonly dataDir: string;
-  readSettings(): Promise<Record<string, unknown>>;
-  writeSettings(values: Record<string, unknown>): Promise<Record<string, unknown>>;
-  handle(method: string, handler: (params: unknown) => unknown | Promise<unknown>): void;
 }

@@ -20,4 +20,4 @@ jobs:
       - run: npm ci
       - run: npm run check
       - name: Built files match the source
-        run: git diff --exit-code -- desktop.js desktop.css web backend
+        run: git diff --exit-code -- desktop.js desktop.css web

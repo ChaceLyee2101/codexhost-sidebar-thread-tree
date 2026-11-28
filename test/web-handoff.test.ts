@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { WebExtensionApi } from "@codexhost/shared-contracts";
+import {
+  threadTreeSnapshotSchema,
+  type ThreadTreeSnapshot,
+  type WebExtensionApi,
+} from "@codexhost/shared-contracts";
 import { activateWebHandoffs, threadIdOfRowKey, webTimeLabel } from "../src/web/handoff-web.js";
 
 const ID = "sidebar-thread-tree";
@@ -11,7 +15,6 @@ afterEach(() => {
   for (const stop of cleanups.splice(0)) stop();
   document.body.replaceChildren();
   document.documentElement.lang = "";
-  Reflect.deleteProperty(navigator, "serviceWorker");
 });
 
 async function settle(): Promise<void> {
@@ -50,10 +53,46 @@ function webRow(list: HTMLElement, threadId: string, title: string, agent: strin
   return { branch, row };
 }
 
-function webApi(answer: unknown) {
+type TreeNodeInput = { harnessId?: string; title?: string; archived?: boolean; updatedAtMs?: number };
+
+/** A Thread tree as codexhost 0.29.0 and later send it, checked against their contract. */
+function tree(
+  nodes: Record<string, TreeNodeInput>,
+  handoffs: Record<string, { sourceThreadId: string; createdAtMs: number }> = {
+    claude: { sourceThreadId: "codex", createdAtMs: 5 },
+  },
+): ThreadTreeSnapshot {
+  return threadTreeSnapshotSchema.parse({
+    revision: 1,
+    parents: {},
+    handoffs,
+    nodes: Object.fromEntries(
+      Object.entries(nodes).map(([threadId, node]) => [
+        threadId,
+        { harnessId: "codex", status: "idle", archived: false, ...node },
+      ]),
+    ),
+    truncated: false,
+  });
+}
+
+/** `claude` continues `codex`, and Web shows both. */
+const SHOWN = { claude: { harnessId: "claude-code" }, codex: {} };
+
+/**
+ * codexhost Web's extension API: `threads.watchTree` answers after a moment and then whenever a
+ * test pushes a tree. Without `threads`, it is codexhost before 0.29.0.
+ */
+function webApi(initial: ThreadTreeSnapshot | null, options: { threads?: boolean } = {}) {
   const abort = new AbortController();
   const disposers: Array<() => void> = [];
-  const invoke = vi.fn(async (_method: string, _params?: unknown) => answer);
+  const listeners = new Set<(tree: ThreadTreeSnapshot) => void>();
+  const openThread = vi.fn(async (_threadId: string): Promise<void> => undefined);
+  const describe = vi.fn((harnessId: string) =>
+    harnessId === "gemini"
+      ? { name: "Gemini CLI", icon: "http://localhost/base/harness-icons/gemini" }
+      : undefined,
+  );
   const api: WebExtensionApi = {
     id: ID,
     apiVersion: 1,
@@ -72,7 +111,21 @@ function webApi(answer: unknown) {
     track: (dispose) => {
       disposers.push(() => void dispose());
     },
-    backend: { invoke: invoke as WebExtensionApi["backend"]["invoke"] },
+    ...(options.threads === false
+      ? {}
+      : {
+          threads: {
+            watchTree(callback: (tree: ThreadTreeSnapshot) => void) {
+              listeners.add(callback);
+              if (initial) setTimeout(() => callback(initial), 0);
+              return () => {
+                listeners.delete(callback);
+              };
+            },
+          },
+          navigate: { openThread },
+          harnesses: { describe },
+        }),
   };
   const stop = activateWebHandoffs(api, { now: () => NOW });
   cleanups.push(() => {
@@ -80,7 +133,16 @@ function webApi(answer: unknown) {
     abort.abort();
     for (const dispose of disposers) dispose();
   });
-  return { api, invoke, stop };
+  return {
+    api,
+    stop,
+    openThread,
+    describe,
+    listeners,
+    push: (next: ThreadTreeSnapshot) => {
+      for (const listener of [...listeners]) listener(next);
+    },
+  };
 }
 
 const hidden = (element: Element) => element.hasAttribute(`data-cx-ext-${ID}-hidden`);
@@ -100,7 +162,7 @@ describe("context handoffs on Web", () => {
     const claude = webRow(list, "claude", "评估第三方支付 SDK", "claude-code");
     const other = webRow(list, "other", "整理支付接入文档", "claude-code");
     const codex = webRow(list, "codex", "评估第三方支付 SDK", "codex");
-    webApi({ links: [{ target: "claude", source: "codex", at: 5 }], threads: {} });
+    webApi(tree(SHOWN));
     await settle();
 
     expect(hidden(codex.branch)).toBe(true);
@@ -147,29 +209,19 @@ describe("context handoffs on Web", () => {
     );
   });
 
-  it("draws a Thread Web shows nowhere from what the backend says, and opens it when selected", async () => {
+  it("draws a Thread Web shows nowhere from what the Thread tree says, and opens it when selected", async () => {
     document.documentElement.lang = "zh-CN";
-    const worker = new EventTarget();
-    Object.defineProperty(navigator, "serviceWorker", { value: worker, configurable: true });
-    const opened: unknown[] = [];
-    worker.addEventListener("message", (event) => opened.push((event as MessageEvent).data));
     const list = webSidebar();
     const claude = webRow(list, "claude", "评估第三方支付 SDK", "claude-code");
     webRow(list, "other", "别的会话", "codex");
-    const { invoke } = webApi({
-      links: [{ target: "claude", source: "codex", at: 5 }],
-      threads: {
-        codex: {
-          title: "评估第三方支付 SDK",
-          agent: "codex",
-          status: "idle",
-          updatedAt: NOW - 86_400_000,
-        },
-      },
-    });
+    const { openThread } = webApi(
+      tree({
+        claude: { harnessId: "claude-code", title: "评估第三方支付 SDK" },
+        codex: { title: "评估第三方支付 SDK", updatedAtMs: NOW - 86_400_000 },
+      }),
+    );
     await settle();
 
-    expect(invoke).toHaveBeenLastCalledWith("handoffs", { describe: ["codex"] });
     const drawn = claude.branch.querySelector<HTMLElement>('[data-cxh-row-key="handoff:codex"]');
     expect(drawn).not.toBeNull();
     expect(drawn?.querySelector(".titleText")?.textContent).toBe("评估第三方支付 SDK");
@@ -181,14 +233,43 @@ describe("context handoffs on Web", () => {
     expect(drawn?.querySelector(".rowActions")).toBeNull();
 
     drawn?.click();
-    expect(opened).toEqual([{ type: "codexhost/open-session", sessionId: "codex" }]);
+    expect(openThread).toHaveBeenCalledWith("codex");
+  });
+
+  it("names an agent no row shows from codexhost's description of it", async () => {
+    const list = webSidebar();
+    const claude = webRow(list, "claude", "Review", "claude-code");
+    webApi(
+      tree({ claude: { harnessId: "claude-code" }, codex: { harnessId: "gemini", title: "Plan" } }),
+    );
+    await settle();
+
+    const icon = claude.branch.querySelector<HTMLElement>(
+      '[data-cxh-row-key="handoff:codex"] [data-harness-id]',
+    );
+    expect(icon?.getAttribute("data-harness-id")).toBe("gemini");
+    expect(icon?.getAttribute("aria-label")).toBe("Gemini CLI");
+    expect(icon?.querySelector("img")?.getAttribute("src")).toBe(
+      "http://localhost/base/harness-icons/gemini",
+    );
+  });
+
+  it("leaves out an archived Thread Web shows nowhere", async () => {
+    const list = webSidebar();
+    const claude = webRow(list, "claude", "Review", "claude-code");
+    webApi(
+      tree({ claude: { harnessId: "claude-code" }, codex: { title: "Plan", archived: true } }),
+    );
+    await settle();
+
+    expect(claude.branch.querySelector(".cxh-handoff")).toBeNull();
   });
 
   it("shows the whole group where the older Thread stands when it sorts first, and cleans up", async () => {
     const list = webSidebar();
     const codex = webRow(list, "codex", "Plan the run", "codex");
     const claude = webRow(list, "claude", "Plan the run", "claude-code");
-    const { stop } = webApi({ links: [{ target: "claude", source: "codex", at: 5 }], threads: {} });
+    const { stop, listeners } = webApi(tree(SHOWN));
     await settle();
 
     expect(codex.branch.hasAttribute(`data-cx-ext-${ID}-anchor`)).toBe(true);
@@ -207,9 +288,41 @@ describe("context handoffs on Web", () => {
     ]);
 
     stop();
+    expect(listeners.size).toBe(0);
     expect(codex.branch.querySelector(".cxh-handoff")).toBeNull();
     expect(codex.branch.hasAttribute(`data-cx-ext-${ID}-anchor`)).toBe(false);
     expect(hidden(claude.branch)).toBe(false);
+  });
+
+  it("follows the trees codexhost pushes", async () => {
+    const list = webSidebar();
+    const claude = webRow(list, "claude", "Plan the run", "claude-code");
+    const codex = webRow(list, "codex", "Plan the run", "codex");
+    const { push } = webApi(tree(SHOWN, {}));
+    await settle();
+    expect(claude.branch.querySelector(".cxh-handoff")).toBeNull();
+
+    // A handoff starts the Thread that received context.
+    push(tree(SHOWN));
+    await settle();
+    expect(claude.branch.querySelector(".cxh-handoff")).not.toBeNull();
+    expect(hidden(codex.branch)).toBe(true);
+
+    // A Thread whose row Web still shows keeps its place in the group, archived or not.
+    push(tree({ ...SHOWN, codex: { archived: true } }));
+    await settle();
+    expect(claude.branch.querySelector(".cxh-handoff")).not.toBeNull();
+  });
+
+  it("leaves Web's sidebar alone on codexhost before 0.29.0", async () => {
+    const list = webSidebar();
+    const claude = webRow(list, "claude", "Plan the run", "claude-code");
+    const codex = webRow(list, "codex", "Plan the run", "codex");
+    webApi(null, { threads: false });
+    await settle();
+
+    expect(claude.branch.querySelector(".cxh-handoff")).toBeNull();
+    expect(hidden(codex.branch)).toBe(false);
   });
 });
 
@@ -261,7 +374,7 @@ describe("the Web rail's place", () => {
       }),
     ];
     try {
-      webApi({ links: [{ target: "claude", source: "codex", at: 5 }], threads: {} });
+      webApi(tree(SHOWN));
       await settle();
       const group = claude.branch.querySelector<HTMLElement>(".cxh-handoff");
       expect(group?.style.getPropertyValue("--cxh-rail-head")).toBe("18px");

@@ -1,19 +1,15 @@
-// @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import { threadTreeSnapshotSchema, type ThreadTreeSnapshot } from "@codexhost/shared-contracts";
 import {
-  HANDOFF_POLL_MS,
-  HandoffSource,
+  EMPTY_HANDOFFS,
   MAX_HANDOFF_CHAIN,
   handoffChains,
   handoffMembers,
   handoffRail,
-  parseHandoffSnapshot,
+  handoffsOfTree,
+  sameHandoffs,
   type HandoffLink,
 } from "../src/handoff.js";
-
-afterEach(() => {
-  vi.useRealTimers();
-});
 
 const link = (target: string, source: string, at: number): HandoffLink => ({ target, source, at });
 
@@ -52,31 +48,93 @@ describe("handoff chains", () => {
   });
 });
 
-describe("the backend's answer", () => {
-  it("keeps well-formed links and descriptions only", () => {
-    const snapshot = parseHandoffSnapshot({
-      links: [
-        { target: "b", source: "a", at: 5 },
-        { target: "b", source: "z", at: 6 },
-        { target: "c", source: "c", at: 1 },
-        { target: "", source: "a" },
-        "junk",
-        { target: "d", source: "a", at: Number.NaN },
-      ],
-      threads: {
-        a: { title: "Plan", agent: "codex", status: "running", updatedAt: 42 },
-        b: { title: 7, status: "dancing" },
-      },
-    });
+/** A Thread tree as codexhost 0.29.0 and later send it, checked against their contract. */
+function tree(value: unknown): ThreadTreeSnapshot {
+  return threadTreeSnapshotSchema.parse(value);
+}
+
+const node = (extra: Record<string, unknown> = {}) => ({
+  harnessId: "codex",
+  status: "idle",
+  archived: false,
+  ...extra,
+});
+
+describe("handoffs in the Thread tree", () => {
+  it("reads every handoff and what the tree says of its Threads", () => {
+    const snapshot = handoffsOfTree(
+      tree({
+        revision: 3,
+        parents: { child: "a" },
+        handoffs: {
+          c: { sourceThreadId: "b", createdAtMs: 20 },
+          b: { sourceThreadId: "a", createdAtMs: 10 },
+        },
+        nodes: {
+          a: node({ title: "Plan", status: "running", updatedAtMs: 42 }),
+          b: node({ harnessId: "claude-code", status: "waiting", archived: true }),
+          c: node({ title: "Review" }),
+          child: node(),
+        },
+        truncated: false,
+      }),
+    );
     expect(snapshot.links).toEqual([
-      { target: "b", source: "a", at: 5 },
-      { target: "d", source: "a", at: 0 },
+      { target: "b", source: "a", at: 10 },
+      { target: "c", source: "b", at: 20 },
     ]);
     expect(snapshot.threads).toEqual({
-      a: { title: "Plan", agent: "codex", status: "running", updatedAt: 42 },
-      b: {},
+      a: { title: "Plan", agent: "codex", updatedAt: 42 },
+      b: { agent: "claude-code", archived: true },
+      c: { title: "Review", agent: "codex" },
     });
-    expect(parseHandoffSnapshot(null)).toEqual({ links: [], threads: {} });
+  });
+
+  it("finds none in a tree from codexhost before 0.29.0, and skips malformed entries", () => {
+    const old = tree({ revision: 1, parents: {}, nodes: { a: node() }, truncated: false });
+    expect(handoffsOfTree(old)).toBe(EMPTY_HANDOFFS);
+    expect(handoffsOfTree(undefined)).toBe(EMPTY_HANDOFFS);
+    const odd = {
+      ...old,
+      handoffs: {
+        a: { sourceThreadId: "a", createdAtMs: 1 },
+        b: "junk",
+        c: { sourceThreadId: "a", createdAtMs: Number.NaN },
+        d: { sourceThreadId: 7 },
+      },
+    } as unknown as ThreadTreeSnapshot;
+    const snapshot = handoffsOfTree(odd);
+    expect(snapshot.links).toEqual([{ target: "c", source: "a", at: 0 }]);
+    expect(snapshot.threads).toEqual({ a: { agent: "codex" } });
+  });
+
+  it("compares equal whatever order the tree lists its handoffs in", () => {
+    const nodes = { a: node(), b: node(), c: node() };
+    const first = handoffsOfTree(
+      tree({
+        revision: 1,
+        parents: {},
+        handoffs: {
+          b: { sourceThreadId: "a", createdAtMs: 1 },
+          c: { sourceThreadId: "b", createdAtMs: 2 },
+        },
+        nodes,
+        truncated: false,
+      }),
+    );
+    const second = handoffsOfTree(
+      tree({
+        revision: 2,
+        parents: {},
+        handoffs: {
+          c: { sourceThreadId: "b", createdAtMs: 2 },
+          b: { sourceThreadId: "a", createdAtMs: 1 },
+        },
+        nodes,
+        truncated: false,
+      }),
+    );
+    expect(sameHandoffs(first, second)).toBe(true);
   });
 });
 
@@ -88,65 +146,5 @@ describe("the handoff rail", () => {
   it("runs tighter where little space is left of the icons", () => {
     expect(handoffRail(8, -3)).toEqual({ x: -3, width: 8 });
     expect(handoffRail(5, 1).width).toBeGreaterThanOrEqual(4);
-  });
-});
-
-describe("HandoffSource", () => {
-  const answer = { links: [{ target: "b", source: "a", at: 1 }], threads: {} };
-
-  it("asks once at a time, again when the wanted Threads change, and polls", async () => {
-    vi.useFakeTimers();
-    let resolve: (value: unknown) => void = () => undefined;
-    const invoke = vi.fn(
-      () =>
-        new Promise<unknown>((done) => {
-          resolve = done;
-        }),
-    );
-    const onChange = vi.fn();
-    const source = new HandoffSource({ invoke, onChange, visible: () => true, timers: window });
-    source.start();
-    source.refresh();
-    expect(invoke).toHaveBeenCalledTimes(1);
-    resolve(answer);
-    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(source.snapshot.links).toHaveLength(1);
-    resolve(answer);
-    await Promise.resolve();
-    source.want(["a"]);
-    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
-    expect(invoke).toHaveBeenLastCalledWith("handoffs", { describe: ["a"] });
-    resolve(answer);
-    await Promise.resolve();
-    // The same wanted Threads do not ask again.
-    source.want(["a"]);
-    expect(invoke).toHaveBeenCalledTimes(3);
-    await vi.advanceTimersByTimeAsync(HANDOFF_POLL_MS);
-    expect(invoke).toHaveBeenCalledTimes(4);
-    source.dispose();
-  });
-
-  it("retries a failed call soon, then less often", async () => {
-    vi.useFakeTimers();
-    const invoke = vi.fn(() => Promise.reject(new Error("backend is starting")));
-    const source = new HandoffSource({
-      invoke,
-      onChange: () => undefined,
-      visible: () => false,
-      timers: window,
-    });
-    source.start();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(invoke).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(invoke).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(1_999);
-    expect(invoke).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(invoke).toHaveBeenCalledTimes(3);
-    source.dispose();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(invoke).toHaveBeenCalledTimes(3);
   });
 });

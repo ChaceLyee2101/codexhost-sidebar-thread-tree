@@ -1,9 +1,11 @@
 import type { WebExtensionApi, WebExtensionMount } from "@codexhost/shared-contracts";
 import {
-  HandoffSource,
+  EMPTY_HANDOFFS,
   handoffChains,
-  handoffMembers,
   handoffRail,
+  handoffsOfTree,
+  sameHandoffs,
+  type HandoffSnapshot,
   type HandoffThreadInfo,
 } from "../handoff.js";
 
@@ -21,7 +23,10 @@ import {
  * and mirrored in the group: the mirror is rebuilt whenever Web changes the row, and a press, a
  * secondary press or a press on one of its buttons goes to Web's own row. A Thread Web shows
  * nowhere in the list (for example beyond "Show more") gets a row drawn after Web's rows from
- * what the backend says of it; selecting it opens that Thread.
+ * what codexhost's Thread tree says of it; selecting it opens that Thread.
+ *
+ * The handoffs come from `api.threads.watchTree`, which codexhost Web offers from 0.29.0 on;
+ * before that, the extension leaves Web's sidebar as it is.
  */
 
 const BRANCH_SELECTOR = "[data-thread-branch]";
@@ -167,6 +172,8 @@ export function activateWebHandoffs(
   api: WebExtensionApi,
   options: WebHandoffOptions = {},
 ): () => void {
+  const threads = api.threads;
+  if (!threads) return () => undefined;
   const root = options.root ?? document;
   const view = root.defaultView ?? window;
   const now = options.now ?? Date.now;
@@ -196,29 +203,13 @@ export function activateWebHandoffs(
     }
   };
 
-  const source = new HandoffSource({
-    invoke: (method, params) => api.backend.invoke(method, params),
-    onChange: () => {
-      scheduleApply();
-    },
-    visible: () => root.visibilityState !== "hidden",
-    timers: view,
-  });
+  /** The handoffs of the latest Thread tree. */
+  let handoffs: HandoffSnapshot = EMPTY_HANDOFFS;
 
-  /** Opens a Thread as a notification click does: Web's own `codexhost/open-session` message. */
-  const openSession = (threadId: string): void => {
-    const container = view.navigator.serviceWorker as ServiceWorkerContainer | undefined;
-    if (container && typeof container.dispatchEvent === "function") {
-      container.dispatchEvent(
-        new view.MessageEvent("message", {
-          data: { type: "codexhost/open-session", sessionId: threadId },
-        }),
-      );
-      return;
-    }
-    const url = new URL(view.location.href);
-    url.searchParams.set("session", threadId);
-    view.location.assign(url.href);
+  const openThread = (threadId: string): void => {
+    void api.navigate?.openThread(threadId).catch((error: unknown) => {
+      if (!api.signal.aborted) console.warn("codexhost could not open the Thread", error);
+    });
   };
 
   let nextMirrorId = 0;
@@ -343,13 +334,17 @@ export function activateWebHandoffs(
     if (icon) {
       if (sample) icon.replaceWith(sample.cloneNode(true));
       else {
-        // The icon Web serves for every agent (`/harness-icons/<id>`), without its framing.
+        // The icon Web serves for the agent (`/harness-icons/<id>`), without its framing.
         const agent = info.agent ?? "codex";
+        const described = api.harnesses?.describe(agent);
+        const name = described?.name ?? agent;
         icon.setAttribute("data-harness-id", agent);
-        icon.setAttribute("aria-label", agent);
-        icon.setAttribute("title", agent);
+        icon.setAttribute("aria-label", name);
+        icon.setAttribute("title", name);
         const image = root.createElement("img");
-        image.src = new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
+        image.src =
+          described?.icon ??
+          new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
         image.width = ICON_PX;
         image.height = ICON_PX;
         image.alt = "";
@@ -421,7 +416,7 @@ export function activateWebHandoffs(
         event.preventDefault();
         event.stopPropagation();
         if (!unit.native) {
-          openSession(unit.threadId);
+          openThread(unit.threadId);
           return;
         }
         const target = event.target as Element;
@@ -575,11 +570,7 @@ export function activateWebHandoffs(
     if (disposed || api.signal.aborted) return;
 
     const lists = nativeBranches();
-    const shown = new Set<string>();
-    for (const entries of lists.values()) for (const { threadId } of entries) shown.add(threadId);
-    const handoffs = source.snapshot;
-    // Threads Web shows in no list are drawn from what the backend says of them.
-    source.want([...handoffMembers(handoffs.links)].filter((threadId) => !shown.has(threadId)));
+    // Threads Web shows in no list are drawn from what the Thread tree says of them.
     const info = (threadId: string): HandoffThreadInfo | undefined =>
       Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
 
@@ -600,9 +591,11 @@ export function activateWebHandoffs(
       for (const chain of chains) {
         const present = chain.filter((threadId) => branchOf.has(threadId));
         if (present.length === 0) continue;
-        const drawable = chain.filter(
-          (threadId) => branchOf.has(threadId) || Boolean(info(threadId)?.title),
-        );
+        const drawable = chain.filter((threadId) => {
+          if (branchOf.has(threadId)) return true;
+          const described = info(threadId);
+          return Boolean(described?.title) && described?.archived !== true;
+        });
         if (drawable.length < 2) continue;
         const topmost = present.reduce((best, threadId) =>
           (position.get(threadId) ?? 0) < (position.get(best) ?? 0) ? threadId : best,
@@ -726,21 +719,22 @@ export function activateWebHandoffs(
     attributeFilter: ["data-row-key", "data-thread-branch", "aria-selected", "lang"],
   });
 
-  source.start();
+  // codexhost pushes a new tree when a handoff starts a Thread, and whenever a Thread's title,
+  // state or archiving changes; most of those leave the handoffs as they were.
+  const stopWatching = threads.watchTree((tree) => {
+    if (disposed) return;
+    const next = handoffsOfTree(tree);
+    if (sameHandoffs(next, handoffs)) return;
+    handoffs = next;
+    scheduleApply();
+  });
   // Drawn rows show a relative time; a pass a minute keeps it current.
   const timer = view.setInterval(scheduleApply, 60_000);
-  root.addEventListener(
-    "visibilitychange",
-    () => {
-      if (root.visibilityState === "visible") source.refresh();
-    },
-    { signal: api.signal },
-  );
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    source.dispose();
+    stopWatching();
     view.clearInterval(timer);
     if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);
     observer.disconnect();

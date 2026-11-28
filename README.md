@@ -32,7 +32,7 @@ codexhost Web already folds delegated Threads in its sidebar; there the extensio
 
 ## Install
 
-You need codexhost 0.24.0 or later. Handoff links need codexhost 0.27.0 or later, which added context handoff. One installation serves Desktop and Web.
+You need codexhost 0.24.0 or later. Handoff links need codexhost 0.29.0 or later, which reports handoffs to extensions. One installation serves Desktop and Web.
 
 - **From the marketplace.** Open **Marketplace**, find **Sidebar Thread Tree**, install it and turn it on.
 - **From a GitHub link.** Choose **Import plugin → GitHub link** and paste `https://github.com/sduhantao-maker/codexhost-sidebar-thread-tree`.
@@ -45,7 +45,7 @@ It shares the sidebar badge slot with Sidebar Delegation Badges, so only one of 
 - **Never changes a Thread on its own.** Ownership, execution, titles, pinning, archiving and the sidebar's order stay with you and codexhost, and rows from remote Hosts are left alone.
 - **Leaves the sidebar's own rows intact.** The extension never moves or wraps the sidebar's rows. On Desktop it lays its toggle over the agent icon and adds its own rows inside the row's list item. On Web, a row shown next to its handoff is a copy of Web's row, rebuilt whenever Web changes it, while Web's row stays in place, hidden. Rows are hidden only through extension marks. Turn the extension off and the sidebar is exactly as before.
 - **Uses the sidebar's own actions.** A row the extension draws hands pin, rename and archive to the Thread's own row, so they behave exactly as on that row. On Desktop, a Thread without a Desktop row, for example one started in a folder that is not a project or one beyond **Show more**, has no row menu to hand them to. Its **…** button and right-click open the Thread, then Desktop's own **Chat actions** menu in the header, which also offers delete. That menu opens only once the main view shows the Thread, so it never acts on another one.
-- **Stays on your machine.** Parent links and live status come from codexhost through the Desktop extension API (`threads.watchTree`, `sidebar.observeRows`). Handoffs come from the extension's backend, which only reads, on this machine: codexhost's record of handoffs (`mapping-store/handoffs/handoffs.json` in codexhost's data folder) and, for a Thread the sidebar does not show, codexhost's local Thread list (`/v1/thread/list`, on loopback). Nothing leaves this machine. The extension keeps only which trees are expanded, in this Desktop's local storage.
+- **Stays on your machine, with no process of its own.** Parent links, handoffs and live status come from codexhost through its extension API (`threads.watchTree` on Desktop and Web, `sidebar.observeRows` on Desktop), and codexhost sends a new tree when they change. The extension runs no backend and reads none of codexhost's files. Nothing leaves this machine. The extension keeps only which trees are expanded, in this Desktop's local storage.
 
 ## Feedback
 
@@ -59,7 +59,7 @@ npm run check     # type check, tests and build
 npm run package   # dist/sidebar-thread-tree.zip
 ```
 
-`desktop.js` and `desktop.css` (Desktop), `web/index.mjs` and `web/style.css` (Web) and `backend/index.mjs` (backend) are built from `src/` with the esbuild settings of codexhost's own `tools/build-desktop-extension.mjs`, and committed so codexhost can install straight from the repository. CI checks that they match the source. Before opening a pull request, see [CONTRIBUTING.md](CONTRIBUTING.md).
+`desktop.js` and `desktop.css` (Desktop) and `web/index.mjs` and `web/style.css` (Web) are built from `src/` with the esbuild settings of codexhost's own `tools/build-desktop-extension.mjs`, and committed so codexhost can install straight from the repository. CI checks that they match the source. Before opening a pull request, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 To release, raise `version` in `manifest.json`, run `npm run package`, and publish a release with the package and every image the manifest names:
 
