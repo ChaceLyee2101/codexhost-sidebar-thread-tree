@@ -1,6 +1,7 @@
 import type {
   DesktopExtensionApiV1,
   DesktopSidebarRow,
+  DesktopThreadUnreadSnapshot,
   ThreadTreeNode,
   ThreadTreeSnapshot,
   ThreadTreeStatus,
@@ -41,7 +42,9 @@ import {
  *
  * The parent relation, context handoffs and Thread states come from `api.threads.watchTree`, and
  * mounted sidebar rows come from `api.sidebar.observeRows`. codexhost before 0.29.0 reports no
- * handoffs, and the tree then shows delegations only. Rows of other Hosts are untouched.
+ * handoffs, and the tree then shows delegations only. Desktop's unread marks come from
+ * `api.threads.watchUnread`; on a host without it the tree shows none. Rows of other Hosts are
+ * untouched.
  */
 
 const SIDEBAR_SELECTOR = "[data-app-action-sidebar-scroll]";
@@ -75,22 +78,18 @@ export function sidebarThreadTreeLabels(locale: SidebarTreeLocale): SidebarThrea
     expand: (count) => (chinese ? `展开 ${count} 个子会话` : `Expand ${count} child sessions`),
     collapse: (count) => (chinese ? `收起 ${count} 个子会话` : `Collapse ${count} child sessions`),
     status: (status) =>
-      status === "pending"
-        ? chinese
-          ? "等待处理"
-          : "Waiting for you"
-        : status === "running"
-          ? chinese
-            ? "正在运行"
-            : "Running"
-          : status === "unknown"
-            ? chinese
-              ? "状态未知"
-              : "Unknown"
-            : "",
+      ({
+        pending: chinese ? "等待处理" : "Waiting for you",
+        running: chinese ? "正在运行" : "Running",
+        // Desktop's own word for the mark on its rows.
+        unread: chinese ? "未读" : "Unread",
+        unknown: chinese ? "状态未知" : "Unknown",
+        idle: "",
+      })[status],
     children: (count) => (chinese ? `${count} 个子会话` : `${count} child sessions`),
     running: (count) => (chinese ? `${count} 运行中` : `${count} running`),
     pending: (count) => (chinese ? `${count} 待批准` : `${count} needs approval`),
+    unread: (count) => (chinese ? `${count} 未读` : `${count} unread`),
     expandSummary: (title, summary) =>
       chinese ? `${title}，${summary}，展开` : `${title}, ${summary}, expand`,
     // Desktop's own name for the menu it opens.
@@ -190,6 +189,17 @@ interface MountedRow {
   threadId: string;
 }
 
+/** One `api.threads.watchUnread` subscription. */
+interface UnreadWatch {
+  stop: () => void;
+}
+
+function sameUnread(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<string, boolean>) {
+  if (left.size !== right.size) return false;
+  for (const [threadId, unread] of left) if (right.get(threadId) !== unread) return false;
+  return true;
+}
+
 export function activate(
   api: DesktopExtensionApiV1,
   options: SidebarThreadTreeOptions = {},
@@ -221,6 +231,13 @@ export function activate(
   const listIds = new WeakMap<Element, string>();
   let nextListId = 0;
   let lastTouchedRows = new Set<HTMLElement>();
+  /** Desktop's unread marks of the tree's Threads; a Thread whose state is unknown is absent. */
+  let unread: ReadonlyMap<string, boolean> = new Map();
+  /** The Threads the newest watch covers, sorted and joined. */
+  let unreadKey = "";
+  /** The newest watch, and the one whose marks are shown. They differ while a new watch starts. */
+  let currentWatch: UnreadWatch | null = null;
+  let reportingWatch: UnreadWatch | null = null;
 
   const saveExpanded = (): void => {
     try {
@@ -401,6 +418,66 @@ export function activate(
     menu: openMenu,
   };
 
+  const stopWatch = (watch: UnreadWatch | null): void => {
+    try {
+      watch?.stop();
+    } catch {
+      // The host is unloading the extension and reclaims the watch itself.
+    }
+  };
+
+  const setUnread = (next: ReadonlyMap<string, boolean>): void => {
+    if (sameUnread(next, unread)) return;
+    unread = next;
+    scheduleApply();
+  };
+
+  /**
+   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
+   * a watch starts, so the previous watch keeps the marks until the new one knows something.
+   */
+  const watchUnread = (threadIds: readonly string[]): void => {
+    const threads = api.threads;
+    if (!threads.watchUnread || disposed || api.signal.aborted) return;
+    const ids = [...new Set(threadIds)].sort();
+    const key = ids.join("\n");
+    if (key === unreadKey) return;
+    unreadKey = key;
+    // A watch that never reported is replaced outright.
+    if (currentWatch !== reportingWatch) stopWatch(currentWatch);
+    currentWatch = null;
+    if (ids.length === 0) {
+      stopWatch(reportingWatch);
+      reportingWatch = null;
+      setUnread(new Map());
+      return;
+    }
+    const entry: UnreadWatch = { stop: () => undefined };
+    currentWatch = entry;
+    const receive = (snapshot: DesktopThreadUnreadSnapshot): void => {
+      if (disposed || (entry !== currentWatch && entry !== reportingWatch)) return;
+      const known = new Map<string, boolean>();
+      for (const [threadId, value] of Object.entries(snapshot)) {
+        // Null means Desktop's state is not known; it is not a read mark.
+        if (typeof value === "boolean") known.set(threadId, value);
+      }
+      if (entry !== reportingWatch) {
+        if (known.size === 0) return;
+        const previous = reportingWatch;
+        reportingWatch = entry;
+        if (previous !== null && previous !== entry) stopWatch(previous);
+      }
+      setUnread(known);
+    };
+    try {
+      entry.stop = threads.watchUnread(ids, receive);
+    } catch (error) {
+      // The host refused the watch, or is unloading the extension: no marks from it.
+      if (currentWatch === entry) currentWatch = null;
+      if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
+    }
+  };
+
   const apply = (): void => {
     cancelScheduledApply();
     if (disposed || api.signal.aborted || !snapshot) return;
@@ -460,6 +537,7 @@ export function activate(
         archived: node.archived,
         deleted: isDeleted(threadId, node, rows),
         order: 0,
+        unread: unread.get(threadId) === true,
       });
     }
     // codexhost puts both Threads of every handoff among the tree's nodes.
@@ -631,10 +709,18 @@ export function activate(
     subtree: true,
   });
 
+  const stopUnreadWatches = (): void => {
+    stopWatch(currentWatch);
+    if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
+    currentWatch = null;
+    reportingWatch = null;
+  };
+
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
     cancelScheduledApply();
+    stopUnreadWatches();
     observer?.disconnect();
     clearSidebarThreadTree(api, root);
     lastTouchedRows.clear();
@@ -642,6 +728,7 @@ export function activate(
 
   api.track(() => {
     cancelScheduledApply();
+    stopUnreadWatches();
     observer?.disconnect();
     cancelSidebarThreadTreeMotion();
   });
@@ -653,6 +740,7 @@ export function activate(
   api.threads.watchTree((current) => {
     snapshot = current;
     handoffLinks = handoffsOfTree(current).links;
+    watchUnread(Object.keys(current.nodes));
     apply();
   });
 

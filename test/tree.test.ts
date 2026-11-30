@@ -43,8 +43,9 @@ describe("sidebar Thread tree placement", () => {
         status: "idle",
         descendants: 3,
         expanded: true,
+        unread: false,
         rollup: "pending",
-        activity: { running: 1, pending: 1 },
+        activity: { running: 1, pending: 1, unread: 0 },
         nodes: [
           {
             threadId: "child",
@@ -52,8 +53,9 @@ describe("sidebar Thread tree placement", () => {
             status: "running",
             descendants: 1,
             expanded: true,
+            unread: false,
             rollup: "pending",
-            activity: { running: 0, pending: 1 },
+            activity: { running: 0, pending: 1, unread: 0 },
           },
           {
             threadId: "leaf",
@@ -61,8 +63,9 @@ describe("sidebar Thread tree placement", () => {
             status: "pending",
             descendants: 0,
             expanded: false,
+            unread: false,
             rollup: "idle",
-            activity: { running: 0, pending: 0 },
+            activity: { running: 0, pending: 0, unread: 0 },
           },
           {
             threadId: "other",
@@ -70,8 +73,9 @@ describe("sidebar Thread tree placement", () => {
             status: "unknown",
             descendants: 0,
             expanded: false,
+            unread: false,
             rollup: "idle",
-            activity: { running: 0, pending: 0 },
+            activity: { running: 0, pending: 0, unread: 0 },
           },
         ],
       },
@@ -106,8 +110,9 @@ describe("sidebar Thread tree placement", () => {
         status: "idle",
         descendants: 2,
         expanded: false,
+        unread: false,
         rollup: "pending",
-        activity: { running: 1, pending: 1 },
+        activity: { running: 1, pending: 1, unread: 0 },
         nodes: [],
       },
     });
@@ -152,6 +157,33 @@ describe("sidebar Thread tree placement", () => {
     }
   });
 
+  it("marks unread Threads that are not running or waiting, and counts them below each Thread", () => {
+    const plans = planSidebarThreadTree({
+      parents: { a: "root", b: "root", c: "root", d: "root", e: "a" },
+      threads: new Map([
+        ["root", { ...thread("idle"), unread: true }],
+        ["a", { ...thread("idle", 5), unread: true }],
+        ["b", { ...thread("running", 4), unread: true }],
+        ["c", { ...thread("pending", 3), unread: true }],
+        ["d", { ...thread("unknown", 2), unread: true }],
+        ["e", { ...thread("idle"), unread: false }],
+      ]),
+      rows: [{ key: "root", threadId: "root", list: "l" }],
+      expanded: (id) => id === "root",
+    });
+    const plan = plans.get("root");
+    if (plan?.kind !== "root") throw new Error("expected a root plan");
+    expect(plan.tree.unread).toBe(true);
+    expect(plan.tree.activity).toEqual({ running: 1, pending: 1, unread: 2 });
+    expect(plan.tree.nodes.map((node) => [node.threadId, node.unread])).toEqual([
+      ["a", true],
+      ["b", false],
+      ["c", false],
+      ["d", true],
+    ]);
+    expect(plan.tree.nodes[0]?.activity).toEqual({ running: 0, pending: 0, unread: 0 });
+  });
+
   it("ranks pending > running > unknown > idle without conflating unknown with idle", () => {
     expect(SIDEBAR_THREAD_TREE_MAX_INDENT_DEPTH).toBe(3);
     expect(mostUrgentSidebarThreadStatus(["idle", "unknown"])).toBe("unknown");
@@ -167,8 +199,9 @@ describe("handoff groups", () => {
     status: "idle" as const,
     descendants,
     expanded: false,
+    unread: false,
     rollup: "idle" as const,
-    activity: { running: 0, pending: 0 },
+    activity: { running: 0, pending: 0, unread: 0 },
     nodes: [],
   });
 
@@ -215,7 +248,7 @@ describe("handoff groups", () => {
     expect(plans.get("codex")).toEqual({
       kind: "virtual",
       tree: unit("claude"),
-      handoff: [{ ...unit("codex", 1), rollup: "running", activity: { running: 1, pending: 0 } }],
+      handoff: [{ ...unit("codex", 1), rollup: "running", activity: { running: 1, pending: 0, unread: 0 } }],
     });
     expect(plans.get("claude")).toEqual({ kind: "hidden", rootId: "claude" });
   });

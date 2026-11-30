@@ -181,6 +181,11 @@ button.cxh-tree-identity::after {
   color: var(--color-text-warning, #e25507);
 }
 
+/* As the Web summary colors its unread count. */
+.cxh-tree-summary [data-activity="unread"] {
+  color: var(--color-text-accent, #0285ff);
+}
+
 /* Codexhost rows: the same metrics as the native rows of their list. */
 .cxh-tree-row {
   box-sizing: border-box;
@@ -263,6 +268,15 @@ button.cxh-tree-identity {
   height: 8px;
   border-radius: 9999px;
   background: var(--color-text-warning, #e25507);
+}
+
+/* Desktop's own unread mark: an 8px dot in its accent color. */
+.cxh-tree-status[data-status="unread"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--color-accent, #0285ff);
 }
 
 .cxh-tree-status[data-status="unknown"]::before {

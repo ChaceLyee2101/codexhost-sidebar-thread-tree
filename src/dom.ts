@@ -122,13 +122,17 @@ export interface SidebarThreadTreeView extends Omit<SidebarThreadTreeRoot, "node
   handoff?: SidebarThreadTreeView[];
 }
 
+/** What a codexhost row shows after its title: its state, or Desktop's unread mark. */
+export type SidebarThreadTreeIndicator = SidebarThreadTreeStatus | "unread";
+
 export interface SidebarThreadTreeLabels {
   expand(count: number): string;
   collapse(count: number): string;
-  status(status: SidebarThreadTreeStatus): string;
+  status(status: SidebarThreadTreeIndicator): string;
   children(count: number): string;
   running(count: number): string;
   pending(count: number): string;
+  unread(count: number): string;
   expandSummary(title: string, summary: string): string;
   /** The button that opens Desktop's own menu of a Thread without a Desktop row. */
   actions: string;
@@ -576,7 +580,7 @@ function spinner(ownerDocument: Document): SVGSVGElement {
 
 function statusNode(
   ownerDocument: Document,
-  status: SidebarThreadTreeStatus,
+  status: SidebarThreadTreeIndicator,
   label: string,
 ): HTMLElement | null {
   if (status === "idle") return null;
@@ -592,10 +596,10 @@ function statusNode(
 
 interface SummaryPart {
   text: string;
-  activity?: "running" | "pending";
+  activity?: "running" | "pending" | "unread";
 }
 
-/** The Web sidebar's summary: the count, then running and waiting work when there is any. */
+/** The Web sidebar's summary: the count, then running and waiting work and unread results. */
 function summaryParts(
   count: number,
   activity: SidebarThreadTreeActivity,
@@ -606,6 +610,8 @@ function summaryParts(
     parts.push({ text: ` · ${labels.running(activity.running)}`, activity: "running" });
   if (activity.pending > 0)
     parts.push({ text: ` · ${labels.pending(activity.pending)}`, activity: "pending" });
+  if (activity.unread > 0)
+    parts.push({ text: ` · ${labels.unread(activity.unread)}`, activity: "unread" });
   return parts;
 }
 
@@ -668,6 +674,7 @@ function treeRow(
     threadId: string;
     depth: number;
     status: SidebarThreadTreeStatus;
+    unread: boolean;
     descendants: number;
     expanded: boolean;
   } & SidebarThreadTreeDisplay,
@@ -706,7 +713,9 @@ function treeRow(
   title.textContent = node.title;
   title.title = node.title;
   row.append(identity, title);
-  const status = statusNode(ownerDocument, node.status, labels.status(node.status));
+  // A running or waiting Thread is never marked unread, so the mark only replaces idle or unknown.
+  const indicator: SidebarThreadTreeIndicator = node.unread ? "unread" : node.status;
+  const status = statusNode(ownerDocument, indicator, labels.status(indicator));
   if (status) row.append(status);
   return row;
 }
@@ -769,6 +778,7 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
           view.root.agent,
           view.root.current,
           view.status,
+          view.unread,
           view.root.harness.signature,
         ]
       : view.root.title,
@@ -779,6 +789,7 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
       node.agent,
       node.harness.signature,
       node.status,
+      node.unread,
       node.current,
       node.descendants,
       node.expanded,
@@ -815,6 +826,7 @@ function unitBranch(
       threadId: unit.threadId,
       depth: 0,
       status: unit.status,
+      unread: unit.unread,
       descendants: unit.descendants,
       expanded: unit.expanded,
       rollup: unit.rollup,

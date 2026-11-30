@@ -345,6 +345,10 @@
       const thread = threads.get(threadId);
       return thread !== void 0 && !thread.archived && thread.deleted !== true;
     };
+    const unreadOf = (threadId) => {
+      const thread = threads.get(threadId);
+      return thread?.unread === true && thread.status !== "running" && thread.status !== "pending";
+    };
     const childrenOf = /* @__PURE__ */ new Map();
     for (const childId of Object.keys(input.parents)) {
       const parentId = parentOf(childId);
@@ -368,28 +372,32 @@
     };
     const walk = (parentId, depth, emit, out) => {
       let count = 0;
+      let unread = 0;
       const statuses = [];
       for (const childId of childrenOf.get(parentId) ?? []) {
         const status = threads.get(childId)?.status ?? "idle";
+        const childUnread = unreadOf(childId);
         const expanded = input.expanded(childId);
         const node = {
           threadId: childId,
           depth,
           status,
+          unread: childUnread,
           descendants: 0,
           expanded,
           rollup: "idle",
-          activity: { running: 0, pending: 0 }
+          activity: { running: 0, pending: 0, unread: 0 }
         };
         if (emit) out.push(node);
         const below = walk(childId, depth + 1, emit && expanded, out);
         node.descendants = below.count;
         node.rollup = mostUrgentSidebarThreadStatus(below.statuses);
-        node.activity = activityOf(below.statuses);
+        node.activity = activityOf(below.statuses, below.unread);
         count += 1 + below.count;
+        unread += Number(childUnread) + below.unread;
         statuses.push(status, ...below.statuses);
       }
-      return { count, statuses };
+      return { count, statuses, unread };
     };
     const trees = /* @__PURE__ */ new Map();
     const treeOf = (rootId) => {
@@ -397,14 +405,15 @@
       if (!tree) {
         const nodes = [];
         const expanded = input.expanded(rootId);
-        const { count, statuses } = walk(rootId, 1, expanded, nodes);
+        const { count, statuses, unread } = walk(rootId, 1, expanded, nodes);
         tree = {
           threadId: rootId,
           status: threads.get(rootId)?.status ?? "idle",
+          unread: unreadOf(rootId),
           descendants: count,
           expanded,
           rollup: mostUrgentSidebarThreadStatus(statuses),
-          activity: activityOf(statuses),
+          activity: activityOf(statuses, unread),
           nodes
         };
         trees.set(rootId, tree);
@@ -455,14 +464,14 @@
     }
     return plans;
   }
-  function activityOf(statuses) {
+  function activityOf(statuses, unread) {
     let running = 0;
     let pending = 0;
     for (const status of statuses) {
       if (status === "running") running += 1;
       else if (status === "pending") pending += 1;
     }
-    return { running, pending };
+    return { running, pending, unread };
   }
 
   // src/dom.ts
@@ -851,6 +860,8 @@
       parts.push({ text: ` \xB7 ${labels.running(activity.running)}`, activity: "running" });
     if (activity.pending > 0)
       parts.push({ text: ` \xB7 ${labels.pending(activity.pending)}`, activity: "pending" });
+    if (activity.unread > 0)
+      parts.push({ text: ` \xB7 ${labels.unread(activity.unread)}`, activity: "unread" });
     return parts;
   }
   function summaryButton(ownerDocument, node, labels) {
@@ -914,7 +925,8 @@
     title.textContent = node.title;
     title.title = node.title;
     row.append(identity, title);
-    const status = statusNode(ownerDocument, node.status, labels.status(node.status));
+    const indicator = node.unread ? "unread" : node.status;
+    const status = statusNode(ownerDocument, indicator, labels.status(indicator));
     if (status) row.append(status);
     return row;
   }
@@ -961,6 +973,7 @@
         view.root.agent,
         view.root.current,
         view.status,
+        view.unread,
         view.root.harness.signature
       ] : view.root.title,
       view.nodes.map((node) => [
@@ -970,6 +983,7 @@
         node.agent,
         node.harness.signature,
         node.status,
+        node.unread,
         node.current,
         node.descendants,
         node.expanded,
@@ -994,6 +1008,7 @@
         threadId: unit.threadId,
         depth: 0,
         status: unit.status,
+        unread: unit.unread,
         descendants: unit.descendants,
         expanded: unit.expanded,
         rollup: unit.rollup,
@@ -1417,10 +1432,18 @@
     return {
       expand: (count) => chinese ? `\u5C55\u5F00 ${count} \u4E2A\u5B50\u4F1A\u8BDD` : `Expand ${count} child sessions`,
       collapse: (count) => chinese ? `\u6536\u8D77 ${count} \u4E2A\u5B50\u4F1A\u8BDD` : `Collapse ${count} child sessions`,
-      status: (status) => status === "pending" ? chinese ? "\u7B49\u5F85\u5904\u7406" : "Waiting for you" : status === "running" ? chinese ? "\u6B63\u5728\u8FD0\u884C" : "Running" : status === "unknown" ? chinese ? "\u72B6\u6001\u672A\u77E5" : "Unknown" : "",
+      status: (status) => ({
+        pending: chinese ? "\u7B49\u5F85\u5904\u7406" : "Waiting for you",
+        running: chinese ? "\u6B63\u5728\u8FD0\u884C" : "Running",
+        // Desktop's own word for the mark on its rows.
+        unread: chinese ? "\u672A\u8BFB" : "Unread",
+        unknown: chinese ? "\u72B6\u6001\u672A\u77E5" : "Unknown",
+        idle: ""
+      })[status],
       children: (count) => chinese ? `${count} \u4E2A\u5B50\u4F1A\u8BDD` : `${count} child sessions`,
       running: (count) => chinese ? `${count} \u8FD0\u884C\u4E2D` : `${count} running`,
       pending: (count) => chinese ? `${count} \u5F85\u6279\u51C6` : `${count} needs approval`,
+      unread: (count) => chinese ? `${count} \u672A\u8BFB` : `${count} unread`,
       expandSummary: (title, summary) => chinese ? `${title}\uFF0C${summary}\uFF0C\u5C55\u5F00` : `${title}, ${summary}, expand`,
       // Desktop's own name for the menu it opens.
       actions: chinese ? "\u804A\u5929\u64CD\u4F5C" : "Chat actions"
@@ -1480,6 +1503,11 @@
     if (iconUrl) return `url:${iconUrl}`;
     return "fallback";
   }
+  function sameUnread(left, right) {
+    if (left.size !== right.size) return false;
+    for (const [threadId, unread] of left) if (right.get(threadId) !== unread) return false;
+    return true;
+  }
   function activate(api, options = {}) {
     const root = options.root ?? document;
     const view = root.defaultView ?? window;
@@ -1502,6 +1530,10 @@
     const listIds = /* @__PURE__ */ new WeakMap();
     let nextListId = 0;
     let lastTouchedRows = /* @__PURE__ */ new Set();
+    let unread = /* @__PURE__ */ new Map();
+    let unreadKey = "";
+    let currentWatch = null;
+    let reportingWatch = null;
     const saveExpanded = () => {
       try {
         storage?.setItem(
@@ -1643,6 +1675,55 @@
       native: nativeRow,
       menu: openMenu
     };
+    const stopWatch = (watch) => {
+      try {
+        watch?.stop();
+      } catch {
+      }
+    };
+    const setUnread = (next) => {
+      if (sameUnread(next, unread)) return;
+      unread = next;
+      scheduleApply();
+    };
+    const watchUnread = (threadIds) => {
+      const threads = api.threads;
+      if (!threads.watchUnread || disposed || api.signal.aborted) return;
+      const ids = [...new Set(threadIds)].sort();
+      const key = ids.join("\n");
+      if (key === unreadKey) return;
+      unreadKey = key;
+      if (currentWatch !== reportingWatch) stopWatch(currentWatch);
+      currentWatch = null;
+      if (ids.length === 0) {
+        stopWatch(reportingWatch);
+        reportingWatch = null;
+        setUnread(/* @__PURE__ */ new Map());
+        return;
+      }
+      const entry = { stop: () => void 0 };
+      currentWatch = entry;
+      const receive = (snapshot2) => {
+        if (disposed || entry !== currentWatch && entry !== reportingWatch) return;
+        const known = /* @__PURE__ */ new Map();
+        for (const [threadId, value] of Object.entries(snapshot2)) {
+          if (typeof value === "boolean") known.set(threadId, value);
+        }
+        if (entry !== reportingWatch) {
+          if (known.size === 0) return;
+          const previous = reportingWatch;
+          reportingWatch = entry;
+          if (previous !== null && previous !== entry) stopWatch(previous);
+        }
+        setUnread(known);
+      };
+      try {
+        entry.stop = threads.watchUnread(ids, receive);
+      } catch (error) {
+        if (currentWatch === entry) currentWatch = null;
+        if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
+      }
+    };
     const apply = () => {
       cancelScheduledApply();
       if (disposed || api.signal.aborted || !snapshot) return;
@@ -1685,7 +1766,8 @@
           status: mapTreeStatus(node.status),
           archived: node.archived,
           deleted: isDeleted(threadId, node, rows),
-          order: 0
+          order: 0,
+          unread: unread.get(threadId) === true
         });
       }
       const plans = planSidebarThreadTree({
@@ -1814,16 +1896,24 @@
       childList: true,
       subtree: true
     });
+    const stopUnreadWatches = () => {
+      stopWatch(currentWatch);
+      if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
+      currentWatch = null;
+      reportingWatch = null;
+    };
     const cleanup = () => {
       if (disposed) return;
       disposed = true;
       cancelScheduledApply();
+      stopUnreadWatches();
       observer?.disconnect();
       clearSidebarThreadTree(api, root);
       lastTouchedRows.clear();
     };
     api.track(() => {
       cancelScheduledApply();
+      stopUnreadWatches();
       observer?.disconnect();
       cancelSidebarThreadTreeMotion();
     });
@@ -1834,6 +1924,7 @@
     api.threads.watchTree((current) => {
       snapshot = current;
       handoffLinks = handoffsOfTree(current).links;
+      watchUnread(Object.keys(current.nodes));
       apply();
     });
     return cleanup;

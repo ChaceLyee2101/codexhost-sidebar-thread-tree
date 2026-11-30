@@ -5,6 +5,7 @@ import {
   threadTreeSnapshotSchema,
   type DesktopExtensionApiV1,
   type DesktopSidebarRow,
+  type DesktopThreadUnreadSnapshot,
   type ThreadTreeNode,
   type ThreadTreeSnapshot,
 } from "@codexhost/shared-contracts";
@@ -42,7 +43,20 @@ afterEach(() => {
   window.localStorage.removeItem(SIDEBAR_THREAD_TREE_EXPANDED_KEY);
 });
 
-function createHarness(options: SidebarThreadTreeOptions = {}) {
+/** A subscription to the host's `watchUnread`, as codexhost 0.31.0 and later offer it. */
+interface UnreadSubscription {
+  ids: string[];
+  deliver(snapshot: DesktopThreadUnreadSnapshot): void;
+  stopped: boolean;
+}
+
+/** Lets a scheduled pass run. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+function createHarness(
+  options: SidebarThreadTreeOptions = {},
+  host: { watchUnread?: boolean } = {},
+) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
   const mounted = new Set<Element>();
@@ -50,6 +64,7 @@ function createHarness(options: SidebarThreadTreeOptions = {}) {
   let onRows: ((rows: readonly DesktopSidebarRow[]) => void) | undefined;
   let onTree: ((snapshot: ThreadTreeSnapshot) => void) | undefined;
   const openThread = vi.fn(async (_threadId: string): Promise<void> => undefined);
+  const unreadSubscriptions: UnreadSubscription[] = [];
 
   const api: DesktopExtensionApiV1 = {
     id: "sidebar-thread-tree",
@@ -70,6 +85,23 @@ function createHarness(options: SidebarThreadTreeOptions = {}) {
           onTree = undefined;
         };
       },
+      ...(host.watchUnread
+        ? {
+            watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void) {
+              const subscription: UnreadSubscription = {
+                ids: [...threadIds],
+                deliver: cb,
+                stopped: false,
+              };
+              unreadSubscriptions.push(subscription);
+              // codexhost reports every Thread as unknown at once, then the native state.
+              cb(Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))));
+              return () => {
+                subscription.stopped = true;
+              };
+            },
+          }
+        : {}),
     },
     navigate: { openThread },
     harnesses: {
@@ -122,6 +154,18 @@ function createHarness(options: SidebarThreadTreeOptions = {}) {
     api,
     openThread,
     dispose,
+    unreadSubscriptions,
+    /** Reports Desktop's unread state to the latest subscription; Threads left out are unknown. */
+    pushUnread(values: Record<string, boolean | null>, subscription = unreadSubscriptions.at(-1)) {
+      const target = must(subscription, "unread subscription");
+      if (target.stopped) return;
+      target.deliver(
+        Object.freeze({
+          ...Object.fromEntries(target.ids.map((id) => [id, null])),
+          ...values,
+        }),
+      );
+    },
     setRows(rows: readonly DesktopSidebarRow[]) {
       onRows?.(rows);
     },
@@ -920,5 +964,164 @@ describe("context handoffs on Desktop", () => {
     await settle();
     expect(groupOf()).toBeNull();
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  });
+});
+
+describe("Desktop's native unread state", () => {
+  function setup(lang: string, host: { watchUnread?: boolean } = { watchUnread: true }) {
+    document.documentElement.lang = lang;
+    const harness = createHarness({}, host);
+    const list = document.createElement("div");
+    document.body.append(list);
+    return { harness, list };
+  }
+  const summaryOf = (item: HTMLElement, parentId = "parent") =>
+    item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_EXPAND_ATTRIBUTE}="${parentId}"]`);
+  const drawnRow = (item: HTMLElement, threadId: string) =>
+    item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${threadId}"]`);
+
+  it("marks an unread child in the collapsed summary and on its row, and clears it once read", async () => {
+    const { harness, list } = setup("zh-CN");
+    const parent = makeListRow(list, "parent", "Parent");
+    const child = makeListRow(list, "child", "Child");
+    harness.setRows([parent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { child: "parent" },
+      nodes: { parent: makeNode(PI, "idle", "Parent"), child: makeNode(CODEX, "idle", "Child") },
+    });
+
+    // Every Thread of the tree is watched, rows or not.
+    expect([...must(harness.unreadSubscriptions.at(-1)).ids].sort()).toEqual(["child", "parent"]);
+    expect(summaryOf(parent.item)?.textContent).toBe("1 个子会话");
+
+    harness.pushUnread({ parent: false, child: true });
+    await settle();
+    const summary = must(summaryOf(parent.item), "summary");
+    expect(summary.textContent).toBe("1 个子会话 · 1 未读");
+    expect(summary.querySelector('[data-activity="unread"]')?.textContent).toBe(" · 1 未读");
+
+    must(
+      parent.row.element.querySelector<HTMLElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}="parent"]`),
+      "toggle",
+    ).click();
+    const status = drawnRow(parent.item, "child")?.querySelector<HTMLElement>(".cxh-tree-status");
+    expect(status?.dataset.status).toBe("unread");
+    expect(status?.getAttribute("aria-label")).toBe("未读");
+
+    // Opening the Thread in Desktop marks it read, and the mark goes with it.
+    harness.pushUnread({ parent: false, child: false });
+    await settle();
+    expect(drawnRow(parent.item, "child")?.querySelector(".cxh-tree-status")).toBeNull();
+  });
+
+  it("shows a running or waiting Thread's state instead of its unread mark", async () => {
+    const { harness, list } = setup("en");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([parent.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { run: "parent", wait: "parent", done: "parent" },
+      nodes: {
+        parent: makeNode(PI, "idle", "Parent"),
+        run: makeNode(CODEX, "running", "Run"),
+        wait: makeNode(CODEX, "waiting", "Wait"),
+        done: makeNode(CODEX, "idle", "Done"),
+      },
+    });
+    harness.pushUnread({ parent: false, run: true, wait: true, done: true });
+    await settle();
+    expect(summaryOf(parent.item)?.textContent).toBe(
+      "3 child sessions · 1 running · 1 needs approval · 1 unread",
+    );
+  });
+
+  it("draws the unread mark on a root drawn in place of its child's row", async () => {
+    const { harness, list } = setup("en");
+    const child = makeListRow(list, "child", "Child");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([child.row, parent.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { child: "parent" },
+      nodes: { parent: makeNode(PI, "idle", "Parent"), child: makeNode(CODEX, "idle", "Child") },
+    });
+    harness.pushUnread({ parent: true, child: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
+    const root = drawnRow(child.item, "parent");
+    expect(root?.querySelector<HTMLElement>(".cxh-tree-status")?.dataset.status).toBe("unread");
+    expect(summaryOf(child.item)?.textContent).toBe("1 child sessions");
+  });
+
+  it("treats an unknown state as neither read nor unread, and stays as before on older hosts", async () => {
+    const watched = setup("en");
+    const parent = makeListRow(watched.list, "parent", "Parent");
+    const child = makeListRow(watched.list, "child", "Child");
+    watched.harness.setRows([parent.row, child.row]);
+    const tree = {
+      revision: 1,
+      truncated: false,
+      parents: { child: "parent" },
+      nodes: { parent: makeNode(PI, "idle", "Parent"), child: makeNode(CODEX, "idle", "Child") },
+    };
+    watched.harness.setTree(tree);
+    watched.harness.pushUnread({ parent: null, child: null });
+    await settle();
+    expect(summaryOf(parent.item)?.textContent).toBe("1 child sessions");
+
+    // codexhost 0.30.0 and earlier have no watchUnread.
+    const older = setup("en", {});
+    const otherList = document.createElement("div");
+    document.body.append(otherList);
+    const olderParent = makeListRow(otherList, "parent", "Parent");
+    const olderChild = makeListRow(otherList, "child", "Child");
+    older.harness.setRows([olderParent.row, olderChild.row]);
+    older.harness.setTree(tree);
+    await settle();
+    expect(older.harness.api.threads.watchUnread).toBeUndefined();
+    expect(summaryOf(olderParent.item)?.textContent).toBe("1 child sessions");
+  });
+
+  it("watches again when the tree's Threads change, keeping the last state until the new watch reports", async () => {
+    const { harness, list } = setup("en");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([parent.row]);
+    const nodes = {
+      parent: makeNode(PI, "idle", "Parent"),
+      child: makeNode(CODEX, "idle", "Child"),
+    };
+    harness.setTree({ revision: 1, truncated: false, parents: { child: "parent" }, nodes });
+    harness.pushUnread({ parent: false, child: true });
+    await settle();
+    expect(summaryOf(parent.item)?.textContent).toBe("1 child sessions · 1 unread");
+
+    // A new revision with the same Threads keeps the watch.
+    harness.setTree({ revision: 2, truncated: false, parents: { child: "parent" }, nodes });
+    expect(harness.unreadSubscriptions).toHaveLength(1);
+
+    harness.setTree({
+      revision: 3,
+      truncated: false,
+      parents: { child: "parent", second: "parent" },
+      nodes: { ...nodes, second: makeNode(CODEX, "idle", "Second") },
+    });
+    const [first, second] = harness.unreadSubscriptions;
+    expect([...must(second).ids].sort()).toEqual(["child", "parent", "second"]);
+    // The new watch reports every Thread as unknown first; the mark stays meanwhile.
+    await settle();
+    expect(summaryOf(parent.item)?.textContent).toBe("2 child sessions · 1 unread");
+    expect(must(first).stopped).toBe(false);
+
+    harness.pushUnread({ parent: false, child: true, second: true }, second);
+    await settle();
+    expect(summaryOf(parent.item)?.textContent).toBe("2 child sessions · 2 unread");
+    expect(must(first).stopped).toBe(true);
+
+    harness.dispose();
+    expect(must(second).stopped).toBe(true);
   });
 });

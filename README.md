@@ -15,10 +15,10 @@
 Delegate work to other agents, or hand a conversation to another agent, and the sidebar stays in order. Each delegated Thread folds under the Thread that started it, and Threads that continue one another after a context handoff stand side by side, so a busy project reads as a few tidy groups instead of one long list. A group keeps its members together even when one of them sits further down or is not shown. It works in codexhost Desktop and in codexhost Web.
 
 - **Handoffs stay connected.** Hand a conversation's context to another agent and both Threads stay together, each at its own level: the one that received the context on top, the one it came from right below, joined on their left by the tree's own rounded line. A longer chain of handoffs reads the same way. The earlier Thread joins its successor even when it sits far down the list or behind **Show more**.
-- **Progress at a glance.** A collapsed parent keeps one summary line, such as "5 child sessions · 2 running · 1 needs approval".
+- **Progress at a glance.** A collapsed parent keeps one summary line, such as "5 child sessions · 2 running · 1 needs approval · 1 unread".
 - **Expand in place.** Hover a parent's agent icon and it turns into an arrow. Select it, or the summary line, and nested delegations unfold level by level along rounded guides.
 - **Connected across projects.** A child started in another project still hangs under its parent, and its own project shows that parent above it, so you always see where it belongs.
-- **See what needs you.** Every child row shows its agent, title and live status, so running work and Threads waiting for you stand out.
+- **See what needs you.** Every child row shows its agent, title and live status, and the blue dot Desktop puts on a Thread with a result you have not read, so running work, Threads waiting for you and new results stand out.
 - **Works like a native row.** Select any row to open it. Every row, parents and children alike, offers Desktop's own pin, rename and archive from its hover buttons and right-click menu. A child Desktop does not list in the sidebar, such as one started in a folder that is not a project, offers a **…** button and right-click that open it with Desktop's own **Chat actions** menu, so it can still be renamed, pinned, archived or deleted. On Web, a row moved next to its handoff keeps Web's own look, and its click, right-click menu and buttons act on Web's own row. Opening a Thread expands its parents, and Desktop's next and previous Thread shortcuts follow the tree.
 - **Native look and feel.** Rows take their size, fonts and colors from the sidebar they sit in, in light and dark themes. Motion follows Desktop's own curve and is skipped under Reduce Motion.
 
@@ -32,7 +32,7 @@ codexhost Web already folds delegated Threads in its sidebar; there the extensio
 
 ## Install
 
-You need codexhost 0.24.0 or later. Handoff links need codexhost 0.29.0 or later, which reports handoffs to extensions. One installation serves Desktop and Web.
+You need codexhost 0.24.0 or later. Handoff links need codexhost 0.29.0 or later, which reports handoffs to extensions. Unread marks need codexhost 0.31.0 or later, which reports Desktop's unread state to extensions. One installation serves Desktop and Web.
 
 - **From the marketplace.** Open **Marketplace**, find **Sidebar Thread Tree**, install it and turn it on.
 - **From a GitHub link.** Choose **Import plugin → GitHub link** and paste `https://github.com/sduhantao-maker/codexhost-sidebar-thread-tree`.
