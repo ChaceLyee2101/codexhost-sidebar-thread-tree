@@ -3,6 +3,8 @@ import {
   SIDEBAR_THREAD_TREE_MAX_INDENT_DEPTH,
   mostUrgentSidebarThreadStatus,
   planSidebarThreadTree,
+  sidebarThreadTreeBranchesBelow,
+  sidebarThreadTreeWay,
   type SidebarThreadTreeThread,
 } from "../src/tree.js";
 
@@ -45,7 +47,7 @@ describe("sidebar Thread tree placement", () => {
         expanded: true,
         unread: false,
         rollup: "pending",
-        activity: { running: 1, pending: 1, unread: 0 },
+        activity: { running: 1, pending: 1, unread: 0, firstPending: "leaf" },
         nodes: [
           {
             threadId: "child",
@@ -55,7 +57,7 @@ describe("sidebar Thread tree placement", () => {
             expanded: true,
             unread: false,
             rollup: "pending",
-            activity: { running: 0, pending: 1, unread: 0 },
+            activity: { running: 0, pending: 1, unread: 0, firstPending: "leaf" },
           },
           {
             threadId: "leaf",
@@ -112,7 +114,7 @@ describe("sidebar Thread tree placement", () => {
         expanded: false,
         unread: false,
         rollup: "pending",
-        activity: { running: 1, pending: 1, unread: 0 },
+        activity: { running: 1, pending: 1, unread: 0, firstPending: "leaf" },
         nodes: [],
       },
     });
@@ -174,7 +176,13 @@ describe("sidebar Thread tree placement", () => {
     const plan = plans.get("root");
     if (plan?.kind !== "root") throw new Error("expected a root plan");
     expect(plan.tree.unread).toBe(true);
-    expect(plan.tree.activity).toEqual({ running: 1, pending: 1, unread: 2 });
+    expect(plan.tree.activity).toEqual({
+      running: 1,
+      pending: 1,
+      unread: 2,
+      firstPending: "c",
+      firstUnread: "a",
+    });
     expect(plan.tree.nodes.map((node) => [node.threadId, node.unread])).toEqual([
       ["a", true],
       ["b", false],
@@ -182,6 +190,46 @@ describe("sidebar Thread tree placement", () => {
       ["d", true],
     ]);
     expect(plan.tree.nodes[0]?.activity).toEqual({ running: 0, pending: 0, unread: 0 });
+  });
+
+  it("names the first waiting and the first unread Thread below each Thread, in display order", () => {
+    const plan = (expanded: boolean) =>
+      planSidebarThreadTree({
+        parents: { a: "root", b: "root", a1: "a", a2: "a", b1: "b" },
+        threads: new Map([
+          ["root", thread()],
+          ["a", thread("idle", 20)],
+          ["b", thread("pending", 10)],
+          ["a1", { ...thread("idle", 5), unread: true }],
+          ["a2", thread("pending", 4)],
+          ["b1", { ...thread("idle"), unread: true }],
+        ]),
+        rows: [{ key: "root", threadId: "root", list: "l" }],
+        expanded: () => expanded,
+      }).get("root");
+
+    // Display order is a, a1, a2, b, b1: a Thread comes before the Threads below it.
+    const collapsed = plan(false);
+    if (collapsed?.kind !== "root") throw new Error("expected a root plan");
+    expect(collapsed.tree.nodes).toEqual([]);
+    expect(collapsed.tree.activity).toEqual({
+      running: 0,
+      pending: 2,
+      unread: 2,
+      firstPending: "a2",
+      firstUnread: "a1",
+    });
+
+    const expanded = plan(true);
+    if (expanded?.kind !== "root") throw new Error("expected a root plan");
+    expect(expanded.tree.nodes.map((node) => [node.threadId, node.activity])).toEqual([
+      ["a", { running: 0, pending: 1, unread: 1, firstPending: "a2", firstUnread: "a1" }],
+      ["a1", { running: 0, pending: 0, unread: 0 }],
+      ["a2", { running: 0, pending: 0, unread: 0 }],
+      // b waits itself; only what is below it counts for its own summary.
+      ["b", { running: 0, pending: 0, unread: 1, firstUnread: "b1" }],
+      ["b1", { running: 0, pending: 0, unread: 0 }],
+    ]);
   });
 
   it("ranks pending > running > unknown > idle without conflating unknown with idle", () => {
@@ -302,5 +350,85 @@ describe("handoff groups", () => {
       tree: { threadId: "claude" },
       handoff: [{ threadId: "codex" }],
     });
+  });
+});
+
+describe("the branches below a Thread", () => {
+  it("lists the Threads below one that have Threads of their own, as its tree shows them", () => {
+    const threads = new Map([
+      ["root", thread()],
+      ["child", thread("idle", 1)],
+      ["grandchild", thread()],
+      ["great", thread("running")],
+      ["second", thread("idle", 5)],
+      ["second-leaf", thread()],
+      ["leaf", thread()],
+      ["archived", thread("idle", 9, true)],
+      ["under-archived", thread()],
+      ["loop-a", thread()],
+      ["loop-b", thread()],
+    ]);
+    const parents = {
+      child: "root",
+      grandchild: "child",
+      great: "grandchild",
+      second: "root",
+      "second-leaf": "second",
+      leaf: "root",
+      // An archived Thread is left out with everything below it.
+      archived: "root",
+      "under-archived": "archived",
+      // A Thread the Host does not describe is left out as well.
+      "under-unknown": "leaf",
+      "loop-a": "loop-b",
+      "loop-b": "loop-a",
+    };
+    // In display order: siblings delegated later first, each followed by its own tree.
+    expect(sidebarThreadTreeBranchesBelow({ parents, threads }, "root")).toEqual([
+      "second",
+      "child",
+      "grandchild",
+    ]);
+    expect(sidebarThreadTreeBranchesBelow({ parents, threads }, "grandchild")).toEqual([]);
+    expect(sidebarThreadTreeBranchesBelow({ parents, threads }, "loop-a")).toEqual([]);
+  });
+});
+
+describe("the way from a Thread up to its tree's root", () => {
+  it("runs through every Thread the trees show it under, the root last", () => {
+    const threads = new Map([
+      ["root", thread()],
+      ["child", thread()],
+      ["grandchild", thread("running")],
+      ["sibling", thread()],
+      ["archived", thread("idle", 0, true)],
+      ["under-archived", thread()],
+      ["loop-a", thread()],
+      ["loop-b", thread()],
+    ]);
+    const parents = {
+      child: "root",
+      grandchild: "child",
+      sibling: "root",
+      // An archived Thread is left out with everything below it: its child starts a tree.
+      archived: "root",
+      "under-archived": "archived",
+      // A Thread the Host does not describe is left out as well.
+      "under-unknown": "child",
+      "loop-a": "loop-b",
+      "loop-b": "loop-a",
+    };
+    const way = (threadId: string) => sidebarThreadTreeWay({ parents, threads }, threadId);
+    expect(way("grandchild")).toEqual(["grandchild", "child", "root"]);
+    expect(way("sibling")).toEqual(["sibling", "root"]);
+    // A root's way is the root alone.
+    expect(way("root")).toEqual(["root"]);
+    expect(way("under-archived")).toEqual(["under-archived"]);
+    // A Thread whose ancestry loops is shown as it is, under none of them.
+    expect(way("loop-a")).toEqual(["loop-a"]);
+    // A Thread no tree shows has no way.
+    expect(way("archived")).toEqual([]);
+    expect(way("under-unknown")).toEqual([]);
+    expect(way("nowhere")).toEqual([]);
   });
 });

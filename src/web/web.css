@@ -1,9 +1,13 @@
 /*
  * Context handoffs in codexhost Web's sidebar. Web draws the delegation tree itself; this keeps
  * Threads that continue one another after a handoff next to each other, every one at its own
- * level, and joins them on their left with the tree guides' line: it leaves the first Thread's
- * icon with the guides' elbow turned upward, passes every Thread after it with the guides' elbow,
- * and ends at the last one's icon. The line's place (--cxh-rail-x, --cxh-rail-w, --cxh-icon-cy,
+ * level, and joins them on their left in the tree guides' line. Every handoff is a segment of its
+ * own, from the Thread that gave its context to the one that received it, the one above it: it
+ * leaves the giving Thread's icon with the guides' elbow, runs up, and turns level into the
+ * receiving Thread's icon, ending in a small filled arrowhead a shade darker than the line. A
+ * Thread in the middle of a chain ends one segment and starts the next: they meet its icon a
+ * little below and a little above its middle, and the line breaks between them, so a chain reads
+ * as one handoff after another. The line's place (--cxh-rail-x, --cxh-rail-w, --cxh-icon-cy,
  * --cxh-rail-head) is measured from Web's rows.
  *
  * Web's elements only respond to Host-managed markers (data-cx-ext-sidebar-thread-tree-*).
@@ -36,49 +40,259 @@
   min-width: 0;
 }
 
+/* The line keeps the color of Web's tree guides; the arrowheads take a text color. */
 .cxh-handoff[data-mode="root"]::before,
 .cxh-handoff-unit[data-handoff]::after {
+  --cxh-rail-line: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  --cxh-rail-arrow: var(
+    --dsw-alias-label-tertiary,
+    color-mix(in srgb, currentColor 60%, transparent)
+  );
   content: "";
   position: absolute;
   inset-inline-start: var(--cxh-rail-x, -3px);
   width: var(--cxh-rail-w, 8px);
   pointer-events: none;
   z-index: 1;
-  background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  background: var(--cxh-rail-line);
 }
 
-/* From the first Thread's icon down: the elbow turned upward, then the line. */
+/*
+ * Into the newest Thread's icon: the end of the segment from the Thread below, turned level with
+ * the arrowhead, then the line down. The box starts 2px above the icon's middle, where the
+ * arrowhead needs room, and a patch of the darker color behind that corner, as wide as the
+ * arrowhead at any width of the rail, colors it.
+ */
 .cxh-handoff[data-mode="root"]::before,
 .cxh-handoff-unit[data-handoff="first"]::after {
+  background:
+    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0 top 0 / 45% 5px
+      no-repeat,
+    var(--cxh-rail-line);
   mask:
-    linear-gradient(transparent 8px, black 0) 0 0 / 1px 100% no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 8V7Q.5 4.7 2.5 3.5L10.5 .5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
-      0 0 / 100% 8px no-repeat;
+    linear-gradient(transparent 10px, black 0) 0 0 / 1px 100% no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
+      0 0 / 100% 10px no-repeat;
 }
 
-/* Web's own first row: the line starts at its icon, above the group. */
+/* Web's own row of the newest Thread: the rail's head runs from its icon down to the group. */
 .cxh-handoff[data-mode="root"]::before {
-  top: calc(-1 * var(--cxh-rail-head, 18px));
-  height: var(--cxh-rail-head, 18px);
+  top: calc(-1 * var(--cxh-rail-head, 18px) - 2px);
+  height: calc(var(--cxh-rail-head, 18px) + 2px);
 }
 
 .cxh-handoff-unit[data-handoff="first"]::after {
-  top: var(--cxh-icon-cy, 16px);
+  top: calc(var(--cxh-icon-cy, 16px) - 2px);
   bottom: calc(-1 * var(--cxh-gap, 2px));
 }
 
-/* Every later Thread branches off the line; the last one ends it. */
+/* Every older Thread hangs off the line. */
 .cxh-handoff-unit:is([data-handoff="middle"], [data-handoff="last"])::after {
-  --cxh-stem-end: 0px;
   top: 0;
   bottom: calc(-1 * var(--cxh-gap, 2px));
+}
+
+/*
+ * A Thread in the middle ends the segment from the Thread below, entering its icon 3px under the
+ * middle with the arrowhead, and starts the segment up to the Thread above, leaving its icon 3px
+ * over the middle with the guides' elbow. The line stops at both, so it does not run past the
+ * icon from one segment into the other.
+ */
+.cxh-handoff-unit[data-handoff="middle"]::after {
+  background:
+    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0
+      top calc(var(--cxh-icon-cy, 16px) + 3px - 2px) / 45% 5px no-repeat,
+    var(--cxh-rail-line);
   mask:
-    linear-gradient(black, black) 0 0 / 1px calc(100% - var(--cxh-stem-end)) no-repeat,
+    linear-gradient(black, black) 0 0 / 1px calc(var(--cxh-icon-cy, 16px) - 3px - 8px) no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy, 16px) - 3px - 8px) / 100% 8px no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
+      0 calc(var(--cxh-icon-cy, 16px) + 3px - 2px) / 100% 10px no-repeat,
+    linear-gradient(black, black) 0 calc(var(--cxh-icon-cy, 16px) + 3px + 8px) / 1px 100% no-repeat;
+}
+
+/* The oldest Thread, where the chain started, received none: the line ends at its icon. */
+.cxh-handoff-unit[data-handoff="last"]::after {
+  bottom: calc(100% - var(--cxh-icon-cy, 16px));
+  mask:
+    linear-gradient(black, black) 0 0 / 1px calc(100% - 8px) no-repeat,
     url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
       0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
 }
 
-.cxh-handoff-unit[data-handoff="last"]::after {
-  --cxh-stem-end: 8px;
-  bottom: calc(100% - var(--cxh-icon-cy, 16px));
+/*
+ * The Threads the newest one continues stand behind it: the titles of their own rows take the
+ * secondary text color, so the Thread in use reads first. Not while one is running, waiting for
+ * the user, unread or open, as Web marks a row it shows and as the extension marks a row it draws,
+ * and not under the pointer or keyboard focus on its row, whose summary line is part of it. Only
+ * the title changes: the icon and the state's mark keep their colors. The rule weighs no more
+ * than one class, so Web's fainter look of an archived row stays.
+ */
+:where(
+    .cxh-handoff-unit:not([data-handoff="first"])
+      [data-cxh-row-key][data-thread-depth="0"]:not(
+        :hover,
+        :focus-within,
+        [aria-current="page"],
+        [data-cxh-thread-status],
+        :has(
+          [data-session-status="ongoing"],
+          [data-session-status="warning"],
+          [data-session-status="done"]
+        )
+      )
+  )
+  [data-session-title] {
+  color: var(--dsw-alias-label-secondary, color-mix(in srgb, currentColor 75%, transparent));
+}
+
+/*
+ * The tree of the open Thread, in the path color, as on Desktop. path-web.ts gives every group of
+ * children in that tree its tone (`tone-full` below the open Thread, `tone-dim` elsewhere in the
+ * tree); rows mirrored next to a handoff carry it in data-cxh-tone. Every guide of a group, its
+ * stem from the parent and its branches' stems and elbows, is drawn in the group's tone: the path
+ * color, or that color mixed with transparent at the share the extension gives the document
+ * (--cxh-path-dim-share), darker on a dark theme and lighter on a light one. Guides of other trees
+ * keep Web's look.
+ *
+ * The way from the tree's root down to the open Thread is drawn at full strength: in every group on
+ * the way, the stem from the parent down to the branch the way turns into, and that branch's elbow.
+ * path-web.ts marks the group on the way (`path`), the branches above the one the way turns into
+ * (`path-pass`) and that branch (`path-turn`); mirrored rows carry the same places in
+ * data-cxh-path. Web draws every guide as a ::before: a group's, the stem from the parent's icon to
+ * the first branch; a branch's, its stem and its elbow through one mask. These rules only repaint
+ * those guides, so their shapes, Web's masks, stay Web's. The way leaves the stem where Web's
+ * elbow does, at the icon's middle (--dsh-thread-icon-center-y).
+ *
+ * The path color is Web's tertiary label color unless the extension's settings pick another:
+ * path-web.ts then marks the document, and the stylesheet it adds gives that mark its color
+ * (src/path-color.ts, shared with Desktop, as the share is).
+ */
+[role="group"][data-thread-guide]:is(
+    [data-cx-ext-sidebar-thread-tree-tone-dim],
+    [data-cx-ext-sidebar-thread-tree-tone-full],
+    [data-cxh-tone]
+  ) {
+  --cxh-path: var(
+    --cxh-path-color,
+    var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent))
+  );
+  --cxh-tone: color-mix(in srgb, var(--cxh-path) var(--cxh-path-dim-share), transparent);
+}
+
+[role="group"][data-thread-guide]:is(
+    [data-cx-ext-sidebar-thread-tree-tone-full],
+    [data-cxh-tone="full"]
+  ) {
+  --cxh-tone: var(--cxh-path);
+}
+
+[role="group"][data-thread-guide]:is(
+    [data-cx-ext-sidebar-thread-tree-tone-dim],
+    [data-cx-ext-sidebar-thread-tree-tone-full],
+    [data-cxh-tone]
+  )::before,
+[role="group"][data-thread-guide]:is(
+    [data-cx-ext-sidebar-thread-tree-tone-dim],
+    [data-cx-ext-sidebar-thread-tree-tone-full],
+    [data-cxh-tone]
+  )
+  > [data-thread-branch]::before {
+  background: var(--cxh-tone);
+}
+
+/* A group on the way: its stem, from the parent's icon down to its first branch. */
+[role="group"][data-thread-guide]:is(
+    [data-cx-ext-sidebar-thread-tree-path],
+    [data-cxh-path="group"]
+  )::before {
+  background: var(--cxh-path);
+}
+
+/*
+ * A branch's stem is the first pixel column of its guide, its elbow everything right of it. The
+ * parts never overlap, so a translucent color is painted once, as Web paints its guides.
+ */
+
+/* A branch the way passes: the way runs down its whole stem; its elbow keeps the group's tone. */
+[role="group"][data-thread-guide]
+  > [data-thread-branch]:is(
+    [data-cx-ext-sidebar-thread-tree-path-pass],
+    [data-cxh-path="pass"]
+  )::before {
+  background:
+    linear-gradient(var(--cxh-path), var(--cxh-path)) 0 0 / 1px 100% no-repeat,
+    linear-gradient(var(--cxh-tone), var(--cxh-tone)) 1px 0 / 100% 100% no-repeat;
+}
+
+/* The branch the way turns into: its stem down to the elbow and the elbow; below, the tone. */
+[role="group"][data-thread-guide]
+  > [data-thread-branch]:is(
+    [data-cx-ext-sidebar-thread-tree-path-turn],
+    [data-cxh-path="turn"]
+  )::before {
+  --cxh-path-end: calc(var(--dsh-thread-icon-center-y, 16px) - 5px);
+  background:
+    linear-gradient(var(--cxh-path), var(--cxh-path)) 0 0 / 1px var(--cxh-path-end) no-repeat,
+    linear-gradient(var(--cxh-tone), var(--cxh-tone)) 0 var(--cxh-path-end) / 1px 100% no-repeat,
+    linear-gradient(var(--cxh-path), var(--cxh-path)) 1px 0 / 100% 100% no-repeat;
+}
+
+/* The last branch has no stem below its elbow: all its guide is on the way. */
+[role="group"][data-thread-guide]
+  > [data-thread-branch]:last-child:is(
+    [data-cx-ext-sidebar-thread-tree-path-turn],
+    [data-cxh-path="turn"]
+  )::before {
+  background: var(--cxh-path);
+}
+
+/*
+ * An expanded parent keeps its agent icon, as on Desktop, where Web shows the arrow instead.
+ * Anywhere on a parent's row (a collapsed one's summary line included), or with keyboard focus on
+ * its icon button, the icon turns into the arrow, which points the way the row would fold; only
+ * the button folds it, as before. The compact style's ring around a collapsed parent's icon stays
+ * with the arrow.
+ *
+ * Web draws the arrow as the icon button's empty decorative child (SessionRowContent.tsx); every
+ * rule holds only where the button has one, so Web's own look stays if that changes. Without a
+ * fine pointer nothing here applies: the arrow is then Web's only sign that an expanded row folds.
+ */
+@media (hover: hover) and (pointer: fine) {
+  /* At rest, an expanded parent shows its icon, not the arrow. */
+  [role="treeitem"]:not(:hover)
+    [data-thread-icon-toggle][aria-expanded="true"]:not(:focus-visible):has(
+      > [aria-hidden="true"]:empty
+    )
+    > [aria-hidden="true"]:empty {
+    display: none;
+  }
+
+  [role="treeitem"]:not(:hover)
+    [data-thread-icon-toggle][aria-expanded="true"]:not(:focus-visible):has(
+      > [aria-hidden="true"]:empty
+    )
+    > :not([aria-hidden="true"]:empty) {
+    visibility: visible;
+  }
+
+  /* Anywhere on a parent's row, the arrow takes the icon's place. */
+  [role="treeitem"]:hover
+    [data-thread-icon-toggle]:has(> [aria-hidden="true"]:empty)
+    > [aria-hidden="true"]:empty {
+    display: flex;
+    color: var(--dsw-alias-text-secondary, currentColor);
+  }
+
+  [role="treeitem"]:hover
+    [data-thread-icon-toggle]:has(> [aria-hidden="true"]:empty)
+    > :not([aria-hidden="true"]:empty, [data-thread-ring]) {
+    visibility: hidden;
+  }
+
+  /* The ring shows a collapsed tree's state; it stays around the arrow too. */
+  [role="treeitem"] [data-thread-icon-toggle] > [data-thread-ring][aria-hidden="true"] {
+    visibility: visible;
+  }
 }

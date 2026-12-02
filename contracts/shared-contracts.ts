@@ -23,6 +23,11 @@ export const THREAD_TREE_MAX_NODES = 5000;
 export const threadTreeStatusSchema = z.enum(["running", "waiting", "idle", "unknown"]);
 export type ThreadTreeStatus = z.infer<typeof threadTreeStatusSchema>;
 
+export const threadTreeDelegationSchema = z.object({
+  createdAtMs: z.number().int().nonnegative(),
+});
+export type ThreadTreeDelegation = z.infer<typeof threadTreeDelegationSchema>;
+
 /** The Thread that a context handoff's target continues (codexhost 0.29.0 and later). */
 export const threadTreeHandoffSchema = z.strictObject({
   sourceThreadId: hostThreadIdSchema,
@@ -40,9 +45,11 @@ export const threadTreeNodeSchema = z.strictObject({
 export type ThreadTreeNode = z.infer<typeof threadTreeNodeSchema>;
 
 export const threadTreeSnapshotSchema = z
-  .strictObject({
+  .object({
     revision: z.int().nonnegative(),
     parents: z.record(hostThreadIdSchema, hostThreadIdSchema),
+    /** By child Thread (BytePioneer-AI/codex-host#1477 and later). Every key has a parent edge. */
+    delegations: z.record(hostThreadIdSchema, threadTreeDelegationSchema).optional(),
     /** By target Thread. Both ends of every handoff are in `nodes`. */
     handoffs: z.record(hostThreadIdSchema, threadTreeHandoffSchema).optional(),
     nodes: z.record(hostThreadIdSchema, threadTreeNodeSchema),
@@ -62,6 +69,11 @@ export const threadTreeSnapshotSchema = z
           Object.hasOwn(nodes, target) && Object.hasOwn(nodes, sourceThreadId),
       ),
     "Missing Thread tree node",
+  )
+  .refine(
+    ({ parents, delegations }) =>
+      Object.keys(delegations ?? {}).every((child) => Object.hasOwn(parents, child)),
+    "Delegation metadata requires a matching parent edge",
   );
 export type ThreadTreeSnapshot = z.infer<typeof threadTreeSnapshotSchema>;
 
@@ -106,6 +118,92 @@ export interface DesktopExtensionApiV1 {
   };
   track(teardown: () => void): void;
 }
+
+/**
+ * `packages/renderer-extension/src/desktop-extension-api.ts`: the storage Desktop also hands a
+ * Desktop script (`DesktopExtensionRuntimeApiV1`). It reads and writes the extension's
+ * `settings.json`, the values of its `settingsSchema` included, and `onChange` reports values
+ * saved from Desktop's own settings. `DesktopExtensionApiV1` does not list it, so a script finds it
+ * at run time; an older host may not have it.
+ */
+export interface DesktopExtensionStorageApi {
+  get(): Promise<Record<string, unknown>>;
+  set(values: Record<string, unknown>): Promise<Record<string, unknown>>;
+  onChange(listener: (values: Record<string, unknown>) => void): () => void;
+}
+
+/**
+ * `packages/shared-contracts/src/desktop-extensions.ts`: one field of a manifest's
+ * `settingsSchema`, which Desktop and Web render as the extension's settings form.
+ */
+function localizedText(text: z.ZodString) {
+  return z.strictObject({ en: text, "zh-CN": text });
+}
+
+export const desktopExtensionLocalizedTextSchema = localizedText(z.string().trim().min(1));
+
+const settingField = {
+  key: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u),
+  label: desktopExtensionLocalizedTextSchema,
+  description: desktopExtensionLocalizedTextSchema.optional(),
+};
+const numericSetting = {
+  ...settingField,
+  step: z.number().positive().optional(),
+  default: z.number().optional(),
+};
+const settingOption = z.strictObject({
+  value: z.string(),
+  label: desktopExtensionLocalizedTextSchema,
+});
+export const desktopExtensionSettingFieldSchema = z
+  .discriminatedUnion("type", [
+    z.strictObject({
+      ...settingField,
+      type: z.literal("boolean"),
+      default: z.boolean().optional(),
+    }),
+    z.strictObject({
+      ...settingField,
+      type: z.literal("string"),
+      placeholder: desktopExtensionLocalizedTextSchema.optional(),
+      default: z.string().optional(),
+    }),
+    z.strictObject({
+      ...numericSetting,
+      type: z.literal("number"),
+      min: z.number().optional(),
+      max: z.number().optional(),
+    }),
+    z.strictObject({
+      ...numericSetting,
+      type: z.literal("range"),
+      min: z.number(),
+      max: z.number(),
+    }),
+    z.strictObject({
+      ...settingField,
+      type: z.literal("select"),
+      options: z.array(settingOption).min(1),
+      default: z.string().optional(),
+    }),
+  ])
+  .superRefine((field, ctx) => {
+    const issue = (path: string, message: string) =>
+      ctx.addIssue({ code: "custom", path: [path], message });
+    if (field.type === "number" || field.type === "range") {
+      const { min = -Infinity, max = Infinity, default: value } = field;
+      if (min > max) issue("max", "Must be at least min");
+      if (value !== undefined && (value < min || value > max))
+        issue("default", "Must be within min and max");
+    } else if (field.type === "select") {
+      const values = new Set(field.options.map(({ value }) => value));
+      if (values.size !== field.options.length) issue("options", "Duplicate option values");
+      if (field.default !== undefined && !values.has(field.default))
+        issue("default", "Must match an option value");
+    }
+  });
+export type DesktopExtensionSettingField = z.infer<typeof desktopExtensionSettingFieldSchema>;
 
 export type DesktopExtensionDispose = () => void | Promise<void>;
 export interface DesktopExtensionDefinitionV1 {

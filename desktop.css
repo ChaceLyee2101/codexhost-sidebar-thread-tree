@@ -2,7 +2,7 @@
  * Chrome for the delegated-children tree codexhost adds to Codex Desktop's sidebar.
  *
  * It follows the Web sidebar tree: the icon of a row with children turns into a chevron on
- * hover and while expanded, a collapsed row carries a one-line summary inside its own block, and
+ * hover or keyboard focus, a collapsed row carries a one-line summary inside its own block, and
  * expanded children hang from rounded elbow guides 24px per level. Threads joined by a context
  * handoff share a rail on their left in the same line. Colors come from Desktop's tokens through
  * var(--token, fallback). Row metrics (height, radius, icon and title columns) are measured from
@@ -36,21 +36,38 @@
   transform: translateX(-1px) rotate(-45deg);
 }
 
-[aria-expanded="true"] > .cxh-tree-chevron {
-  display: flex;
-}
-
+/* An expanded parent keeps its Agent icon at rest; when the chevron shows, it points down. */
 [aria-expanded="true"] > .cxh-tree-chevron::before {
   transform: translateY(-1px) rotate(45deg);
 }
 
+/*
+ * Anywhere on a parent's row, its toggle included, or on the summary line of a collapsed one, the
+ * icon turns into the chevron, so the row shows that it expands. Only the chevron expands it; the
+ * rest of the row still opens the Thread.
+ */
 @media (hover: hover) and (pointer: fine) {
-  :is(.cxh-tree-toggle, button.cxh-tree-identity):hover > .cxh-tree-chevron {
+  :is(
+      [data-app-action-sidebar-thread-row]:hover,
+      [data-cx-sidebar-thread-tree-root-collapsed]:has(> .cxh-tree-summary-line:hover)
+    )
+    .cxh-tree-toggle
+    > .cxh-tree-chevron,
+  :is(.cxh-tree-row:hover, .cxh-tree-branch:has(> .cxh-tree-summary-line:hover) > .cxh-tree-row)
+    > button.cxh-tree-identity
+    > .cxh-tree-chevron {
     display: flex;
   }
 
-  .cxh-tree-toggle:hover + [data-codexhost-sidebar-agent-icon],
-  button.cxh-tree-identity:hover > :not(.cxh-tree-chevron) {
+  :is(
+      [data-app-action-sidebar-thread-row]:hover,
+      [data-cx-sidebar-thread-tree-root-collapsed]:has(> .cxh-tree-summary-line:hover)
+    )
+    .cxh-tree-toggle
+    + [data-codexhost-sidebar-agent-icon],
+  :is(.cxh-tree-row:hover, .cxh-tree-branch:has(> .cxh-tree-summary-line:hover) > .cxh-tree-row)
+    > button.cxh-tree-identity
+    > :not(.cxh-tree-chevron) {
     visibility: hidden;
   }
 }
@@ -59,8 +76,8 @@
   display: flex;
 }
 
-.cxh-tree-toggle:is(:focus-visible, [aria-expanded="true"]) + [data-codexhost-sidebar-agent-icon],
-button.cxh-tree-identity:is(:focus-visible, [aria-expanded="true"]) > :not(.cxh-tree-chevron) {
+.cxh-tree-toggle:focus-visible + [data-codexhost-sidebar-agent-icon],
+button.cxh-tree-identity:focus-visible > :not(.cxh-tree-chevron) {
   visibility: hidden;
 }
 
@@ -147,6 +164,7 @@ button.cxh-tree-identity::after {
 
 .cxh-tree-summary {
   all: unset;
+  position: relative;
   box-sizing: border-box;
   display: block;
   width: calc(100% - var(--cxh-summary-start, 46px) - var(--cxh-indent, 0px));
@@ -168,9 +186,65 @@ button.cxh-tree-identity::after {
   }
 }
 
-.cxh-tree-summary:focus-visible {
+/* The button that expands the row lies over the whole summary, so a press anywhere expands. */
+.cxh-tree-summary-expand {
+  all: unset;
+  /* all: unset would inherit a pointer-events: none from around the summary. */
+  pointer-events: auto;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  cursor: var(--cursor-interaction, pointer);
+}
+
+.cxh-tree-summary-expand:focus-visible {
   outline: 2px solid var(--color-ring, Highlight);
   outline-offset: -2px;
+}
+
+/* A segment wraps as a whole, so a narrow sidebar breaks the line between segments. */
+.cxh-tree-summary-part {
+  white-space: nowrap;
+}
+
+/*
+ * A segment that opens the first Thread it counts. It lies above the expand button, and presses
+ * on it reach only it; its hover pill reaches past the text without taking presses there.
+ */
+.cxh-tree-summary-jump {
+  all: unset;
+  /* all: unset would inherit a pointer-events: none from around the summary. */
+  pointer-events: auto;
+  position: relative;
+  z-index: 0;
+  white-space: nowrap;
+  border-radius: 4px;
+  cursor: var(--cursor-interaction, pointer);
+}
+
+.cxh-tree-summary-jump::before {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
+  z-index: -1;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cxh-tree-summary-jump:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .cxh-tree-summary-jump:hover::before {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
+}
+
+.cxh-tree-summary-jump:focus-visible {
+  outline: 2px solid var(--color-ring, Highlight);
+  outline-offset: 1px;
 }
 
 .cxh-tree-summary [data-activity="running"] {
@@ -414,11 +488,97 @@ button.cxh-tree-identity {
 }
 
 /*
+ * The tree of the open Thread, in the path color. dom.ts gives every group of children in that
+ * tree its tone: `full` below the open Thread, `dim` in the rest of the tree. Every guide of a
+ * group, its stem from the parent and its branches' stems and elbows, is drawn in the group's
+ * tone: the path color, or that color mixed with transparent at the share the extension gives the
+ * document (--cxh-path-dim-share), darker on a dark theme and lighter on a light one. Guides of
+ * other trees keep their own color.
+ *
+ * The way from the tree's root down to the open Thread is drawn at full strength: in every group
+ * on the way, the stem from the parent down to the branch the way turns into, and that branch's
+ * elbow. dom.ts marks the groups on the way, the branches the way passes (`pass`) and the one it
+ * turns into (`turn`). A marked branch's ::after draws its part of the way; its ::before draws the
+ * rest of its guide in the group's tone.
+ *
+ * The path color is the guides' text color unless the extension's settings pick another
+ * (`pathColor`): sidebar-tree.ts then marks the document, and a stylesheet the extension puts in
+ * the document while it runs gives each mark its color, for light and for dark themes. The colors
+ * and the share are defined in src/path-color.ts, which Web draws them from too. Desktop resolves
+ * `light-dark()` against its own theme.
+ */
+.cxh-tree-children[data-tone] {
+  --cxh-path: var(
+    --cxh-path-color,
+    var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent))
+  );
+  --cxh-tone: color-mix(in srgb, var(--cxh-path) var(--cxh-path-dim-share), transparent);
+}
+
+.cxh-tree-children[data-tone="full"] {
+  --cxh-tone: var(--cxh-path);
+}
+
+.cxh-tree-children[data-guide][data-tone]::before,
+.cxh-tree-children[data-guide][data-tone] > .cxh-tree-branch::before {
+  background: var(--cxh-tone);
+}
+
+.cxh-tree-children[data-guide][data-path]::before {
+  background: var(--cxh-path);
+}
+
+.cxh-tree-children[data-guide] > .cxh-tree-branch[data-path]::after {
+  --cxh-stem-start: 0px;
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--cxh-guide-axis);
+  top: 0;
+  bottom: calc(-1 * var(--cxh-gap, 0px));
+  width: calc(24px - 7px - 6.5px);
+  pointer-events: none;
+  z-index: 1;
+  background: var(--cxh-path);
+}
+
+.cxh-tree-children[data-guide] > .cxh-tree-branch[data-path]:first-child::after {
+  --cxh-stem-start: max(0px, var(--cxh-guide-start));
+}
+
+/* A branch the way passes: the way runs down its whole stem; its elbow keeps the group's tone. */
+.cxh-tree-children[data-guide] > .cxh-tree-branch[data-path="pass"]::before {
+  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+    0 calc(var(--cxh-icon-cy) - 8px) / 100% 8px no-repeat;
+}
+
+.cxh-tree-children[data-guide] > .cxh-tree-branch[data-path="pass"]::after {
+  mask: linear-gradient(transparent var(--cxh-stem-start), black 0) 0 0 / 1px 100% no-repeat;
+}
+
+/* The branch the way turns into: its stem down to the elbow and the elbow; below, the tone. */
+.cxh-tree-children[data-guide] > .cxh-tree-branch[data-path="turn"]::before {
+  mask: linear-gradient(transparent calc(var(--cxh-icon-cy) - 8px), black 0) 0 0 / 1px
+    calc(100% - var(--cxh-stem-end)) no-repeat;
+}
+
+.cxh-tree-children[data-guide] > .cxh-tree-branch[data-path="turn"]::after {
+  mask:
+    linear-gradient(transparent var(--cxh-stem-start), black 0) 0 0 / 1px
+      calc(var(--cxh-icon-cy) - 8px) no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy) - 8px) / 100% 8px no-repeat;
+}
+
+/*
  * Handoff rail. Threads that continue one another after a context handoff stand next to each
- * other at their own level, and the tree guides' line joins them on their left: it leaves the
- * first Thread's icon with the guides' elbow turned upward, passes every Thread after it with the
- * guides' elbow, and ends at the last one's icon. --cxh-rail-x and --cxh-rail-w place it left of
- * the icon column.
+ * other at their own level, joined on their left by the tree guides' line. Every handoff is a
+ * segment of its own, from the Thread that gave its context to the one that received it, the one
+ * above it: it leaves the giving Thread's icon with the guides' elbow, runs up, and turns level
+ * into the receiving Thread's icon, ending in a small filled arrowhead a shade darker than the
+ * line. A Thread in the middle of a chain ends one segment and starts the next: they meet its
+ * icon a little below and a little above its middle, and the line breaks between them, so a chain
+ * reads as one handoff after another. --cxh-rail-x and --cxh-rail-w place the rail left of the
+ * icon column.
  */
 .cxh-tree-handoff {
   position: relative;
@@ -440,62 +600,117 @@ button.cxh-tree-identity {
 
 :is(.cxh-tree-summary-line, .cxh-tree-children, .cxh-tree-handoff)[data-handoff-head]::after,
 .cxh-tree-branch[data-handoff]::after {
+  --cxh-rail-line: var(
+    --color-border-heavy,
+    var(--color-border, color-mix(in srgb, currentColor 18%, transparent))
+  );
+  --cxh-rail-arrow: var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent));
   content: "";
   position: absolute;
   inset-inline-start: var(--cxh-rail-x, 15.5px);
   width: var(--cxh-rail-w, 10.5px);
   pointer-events: none;
   z-index: 1;
-  background: var(
-    --color-border-heavy,
-    var(--color-border, color-mix(in srgb, currentColor 18%, transparent))
-  );
+  background: var(--cxh-rail-line);
 }
 
-/* From the first Thread's icon down: the elbow turned upward, then the line. */
+/*
+ * Into the first Thread's icon: the end of the segment from the Thread below, turned level with
+ * the arrowhead, then the line down. The box starts 2px above the icon's middle, where the
+ * arrowhead needs room, and a patch of the darker color behind that corner colors the arrowhead.
+ */
 :is(.cxh-tree-summary-line, .cxh-tree-children, .cxh-tree-handoff)[data-handoff-head]::after,
 .cxh-tree-branch[data-handoff="first"]::after {
+  background:
+    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0 top 0 / 5px 5px
+      no-repeat,
+    var(--cxh-rail-line);
   mask:
-    linear-gradient(transparent 8px, black 0) 0 0 / 1px 100% no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 8V7Q.5 4.7 2.5 3.5L10.5 .5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
-      0 0 / 100% 8px no-repeat;
+    linear-gradient(transparent 10px, black 0) 0 0 / 1px 100% no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
+      0 0 / 100% 10px no-repeat;
 }
 
 /* A native first row: the summary line follows it directly, the children and the rest a gap later. */
 .cxh-tree-summary-line[data-handoff-head]::after {
-  top: calc(var(--cxh-row-h, 30px) / -2);
+  top: calc(var(--cxh-row-h, 30px) / -2 - 2px);
   bottom: calc(-1 * var(--cxh-gap, 0px));
 }
 
 .cxh-tree-children[data-handoff-head]::after {
-  top: calc(-1 * (var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px)));
+  top: calc(-1 * (var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px)) - 2px);
   bottom: calc(-1 * var(--cxh-gap, 0px));
 }
 
 .cxh-tree-handoff[data-handoff-head]::after {
-  top: calc(-1 * (var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px)));
-  height: calc(var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px));
+  top: calc(-1 * (var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px)) - 2px);
+  height: calc(var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px) + 2px);
 }
 
 .cxh-tree-branch[data-handoff="first"]::after {
-  top: var(--cxh-icon-cy);
+  top: calc(var(--cxh-icon-cy) - 2px);
   bottom: calc(-1 * var(--cxh-gap, 0px));
 }
 
-/* Every later Thread branches off the line; the last one ends it. */
+/* Every later Thread hangs off the line. */
 .cxh-tree-branch:is([data-handoff="middle"], [data-handoff="last"])::after {
-  --cxh-stem-end: 0px;
   top: 0;
   bottom: calc(-1 * var(--cxh-gap, 0px));
+}
+
+/*
+ * A Thread in the middle ends the segment from the Thread below, entering its icon 3px under the
+ * middle with the arrowhead, and starts the segment up to the Thread above, leaving its icon 3px
+ * over the middle with the guides' elbow. The line stops at both, so it does not run past the
+ * icon from one segment into the other.
+ */
+.cxh-tree-branch[data-handoff="middle"]::after {
+  background:
+    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0
+      top calc(var(--cxh-icon-cy) + 3px - 2px) / 5px 5px no-repeat,
+    var(--cxh-rail-line);
   mask:
-    linear-gradient(black, black) 0 0 / 1px calc(100% - var(--cxh-stem-end)) no-repeat,
+    linear-gradient(black, black) 0 0 / 1px calc(var(--cxh-icon-cy) - 3px - 8px) no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy) - 3px - 8px) / 100% 8px no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
+      0 calc(var(--cxh-icon-cy) + 3px - 2px) / 100% 10px no-repeat,
+    linear-gradient(black, black) 0 calc(var(--cxh-icon-cy) + 3px + 8px) / 1px 100% no-repeat;
+}
+
+/* The last Thread, where the chain started, received none: the line ends at its icon. */
+.cxh-tree-branch[data-handoff="last"]::after {
+  bottom: calc(100% - var(--cxh-icon-cy));
+  mask:
+    linear-gradient(black, black) 0 0 / 1px calc(100% - 8px) no-repeat,
     url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
       0 calc(var(--cxh-icon-cy) - 8px) / 100% 8px no-repeat;
 }
 
-.cxh-tree-branch[data-handoff="last"]::after {
-  --cxh-stem-end: 8px;
-  bottom: calc(100% - var(--cxh-icon-cy));
+/*
+ * The Threads the first one continues stand behind it: their titles take the secondary text
+ * color, so the Thread in use reads first. Not while one is running, waiting, unread or open, and
+ * not under the pointer or keyboard focus, on its row or on the summary line under it, which is
+ * part of the row's block and turns its icon into the arrow as the row does. Only the title
+ * changes; the icon and the mark keep their colors.
+ */
+.cxh-tree-branch:is([data-handoff="middle"], [data-handoff="last"]):not(
+    :has(> .cxh-tree-summary-line:is(:hover, :focus-within))
+  )
+  > .cxh-tree-row:not(
+    :hover,
+    :focus-within,
+    [aria-current="page"],
+    :has(
+      > .cxh-tree-status:is(
+        [data-status="running"],
+        [data-status="pending"],
+        [data-status="unread"]
+      )
+    )
+  )
+  > .cxh-tree-title {
+  color: var(--color-text-secondary, color-mix(in srgb, currentColor 75%, transparent));
 }
 
 /* A tree drawn in place of a member's row hides that native row. */

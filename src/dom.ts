@@ -2,6 +2,12 @@ import type { DesktopExtensionApiV1 } from "@codexhost/shared-contracts";
 import { handoffRail } from "./handoff.js";
 import { SIDEBAR_TREE_MOTION_ATTRIBUTE, cancelSidebarThreadTreeMotion } from "./motion.js";
 import {
+  PATH_COLORS,
+  pathColorStyle,
+  type MarkedPathColor,
+  type PathColor,
+} from "./path-color.js";
+import {
   SIDEBAR_THREAD_TREE_MAX_INDENT_DEPTH,
   type SidebarThreadTreeActivity,
   type SidebarThreadTreeNode,
@@ -30,6 +36,9 @@ export const SIDEBAR_TREE_TOGGLE_CLASS = "cxh-tree-toggle";
 export const SIDEBAR_TREE_CHEVRON_CLASS = "cxh-tree-chevron";
 export const SIDEBAR_TREE_SUMMARY_LINE_CLASS = "cxh-tree-summary-line";
 export const SIDEBAR_TREE_SUMMARY_CLASS = "cxh-tree-summary";
+export const SIDEBAR_TREE_SUMMARY_PART_CLASS = "cxh-tree-summary-part";
+export const SIDEBAR_TREE_SUMMARY_EXPAND_CLASS = "cxh-tree-summary-expand";
+export const SIDEBAR_TREE_SUMMARY_JUMP_CLASS = "cxh-tree-summary-jump";
 export const SIDEBAR_TREE_CHILDREN_CLASS = "cxh-tree-children";
 export const SIDEBAR_TREE_BRANCH_CLASS = "cxh-tree-branch";
 export const SIDEBAR_TREE_ROW_CLASS = "cxh-tree-row";
@@ -48,6 +57,8 @@ export const SIDEBAR_TREE_ICON_PX = 14;
 
 export const SIDEBAR_TREE_TOGGLE_ATTRIBUTE = "data-codexhost-sidebar-tree-toggle";
 export const SIDEBAR_TREE_EXPAND_ATTRIBUTE = "data-codexhost-sidebar-tree-expand";
+/** A segment of a collapsed summary that opens the first Thread it counts: that Thread. */
+export const SIDEBAR_TREE_JUMP_ATTRIBUTE = "data-codexhost-sidebar-tree-jump";
 export const SIDEBAR_TREE_SUMMARY_ATTRIBUTE = "data-codexhost-sidebar-tree-summary";
 export const SIDEBAR_TREE_CHILDREN_ATTRIBUTE = "data-codexhost-sidebar-tree-children";
 export const SIDEBAR_TREE_VIRTUAL_ATTRIBUTE = "data-codexhost-sidebar-tree-virtual";
@@ -67,6 +78,19 @@ export const SIDEBAR_TREE_HANDOFF_ATTRIBUTE = "data-codexhost-sidebar-tree-hando
 export const SIDEBAR_TREE_RAIL_ATTRIBUTE = "data-handoff";
 /** The element after a native root row, which starts the rail at that row's icon. */
 export const SIDEBAR_TREE_RAIL_HEAD_ATTRIBUTE = "data-handoff-head";
+/**
+ * Where the way from the open Thread's tree's root down to the open Thread runs, for the guides
+ * drawn at full strength along it: on a branch it passes on its way down, `pass`; on the branch it
+ * turns into, `turn`; on a group of children it runs through, present without a value.
+ */
+export const SIDEBAR_TREE_PATH_ATTRIBUTE = "data-path";
+/**
+ * On every group of children in the open Thread's tree, how its guides are drawn in the path
+ * color: `full` below the open Thread, `dim` in the rest of the tree. Other trees have none.
+ */
+export const SIDEBAR_TREE_TONE_ATTRIBUTE = "data-tone";
+/** The stylesheet that gives the path color marks their colors. */
+export const SIDEBAR_TREE_COLORS_ATTRIBUTE = "data-codexhost-sidebar-tree-colors";
 /** Every node this module adds carries one of these, so observers can ignore its own writes. */
 export const SIDEBAR_TREE_OWNED_SELECTOR = [
   SIDEBAR_TREE_TOGGLE_ATTRIBUTE,
@@ -75,15 +99,26 @@ export const SIDEBAR_TREE_OWNED_SELECTOR = [
   SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
   SIDEBAR_TREE_HANDOFF_ATTRIBUTE,
   SIDEBAR_TREE_MOTION_ATTRIBUTE,
+  SIDEBAR_TREE_COLORS_ATTRIBUTE,
 ]
   .map((name) => `[${name}]`)
   .join(", ");
 
-export type SidebarTreeMarkName = "hidden" | "root-collapsed" | "root-expanded" | "anchor";
+/** The mark on the document that picks a color other than the default. */
+type PathColorMarkName = `path-${MarkedPathColor}`;
+
+export type SidebarTreeMarkName =
+  | "hidden"
+  | "root-collapsed"
+  | "root-expanded"
+  | "anchor"
+  | PathColorMarkName;
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const PRESENTATION_ATTRIBUTE = "data-codexhost-sidebar-tree-presentation";
 const NATIVE_ROW_SELECTOR = "[data-app-action-sidebar-thread-row]";
+/** A Desktop row's main button, which takes focus for the row. */
+const NATIVE_ROW_BUTTON_SELECTOR = "[data-interactive-row-button]";
 /** Desktop's own buttons on a row (pin, archive), not the row's main button. */
 const NATIVE_ACTION_SELECTOR = "button[aria-label]:not([data-interactive-row-button])";
 const NATIVE_TITLE_SELECTOR = "[data-thread-title]";
@@ -110,14 +145,34 @@ export interface SidebarThreadTreeDisplay {
   harness: SidebarHarnessIcon;
   /** The Thread the main view currently shows. */
   current: boolean;
+  /** The Thread is on the way from the open Thread up to its tree's root, both ends included. */
+  way: boolean;
 }
 
-export type SidebarThreadTreeNodeView = SidebarThreadTreeNode & SidebarThreadTreeDisplay;
+/** A Thread that a segment of a collapsed summary opens. */
+export interface SidebarThreadTreeSummaryTarget {
+  threadId: string;
+  title: string;
+}
+
+/**
+ * What the waiting and unread segments of a collapsed summary open: the first Thread below that
+ * waits for the user, and the first unread one, in display order.
+ */
+export interface SidebarThreadTreeSummaryTargets {
+  pending?: SidebarThreadTreeSummaryTarget;
+  unread?: SidebarThreadTreeSummaryTarget;
+}
+
+export type SidebarThreadTreeNodeView = SidebarThreadTreeNode &
+  SidebarThreadTreeDisplay & { opens?: SidebarThreadTreeSummaryTargets };
 
 export interface SidebarThreadTreeView extends Omit<SidebarThreadTreeRoot, "nodes"> {
   nodes: SidebarThreadTreeNodeView[];
   /** The root as a codexhost row, used when the tree stands in for another member's row. */
   root: SidebarThreadTreeDisplay;
+  /** What the segments of the root's collapsed summary open. */
+  opens?: SidebarThreadTreeSummaryTargets;
   /** The trees of the Threads this one continues after context handoffs, in display order. */
   handoff?: SidebarThreadTreeView[];
 }
@@ -133,14 +188,25 @@ export interface SidebarThreadTreeLabels {
   running(count: number): string;
   pending(count: number): string;
   unread(count: number): string;
+  /** The count of all Threads below, closing a summary that counts some of them first. */
+  total(count: number): string;
   expandSummary(title: string, summary: string): string;
+  /**
+   * A summary segment that opens the first of the `count` Threads it counts: the segment as
+   * shown, then the title of the Thread it opens and, for several, that it is the first of them.
+   */
+  openFirst(part: string, title: string, count: number): string;
   /** The button that opens Desktop's own menu of a Thread without a Desktop row. */
   actions: string;
 }
 
 export interface SidebarThreadTreeHandlers {
-  /** `source` is the element the user acted on, so motion can follow its list. */
-  toggle(threadId: string, source: Element): void;
+  /**
+   * `source` is the element the user acted on, so motion can follow its list. With `wholeTree`,
+   * every Thread below that has Threads of its own expands or collapses along with `threadId`;
+   * otherwise only `threadId` does.
+   */
+  toggle(threadId: string, source: Element, wholeTree?: boolean): void;
   /** A press on a Thread's row or on the rest of its row block. */
   open(threadId: string, source: Element): void;
   /**
@@ -223,11 +289,22 @@ function setVariable(element: HTMLElement, name: string, value: string): void {
   if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
 }
 
-function closestAttribute(target: EventTarget | null, attribute: string): HTMLElement | null {
+/**
+ * Whether a press on an arrow or a summary acts on the whole tree below it: an Option-click, as
+ * on a disclosure triangle in Finder. A click Enter or Space gives a button carries the keys
+ * held but no press count, and acts on one level only.
+ */
+function wholeTree(event: MouseEvent): boolean {
+  return event.altKey && event.detail > 0;
+}
+
+function closestMatching(target: EventTarget | null, selector: string): HTMLElement | null {
   const view = (target as Node | null)?.ownerDocument?.defaultView;
-  return view && target instanceof view.Element
-    ? target.closest<HTMLElement>(`[${attribute}]`)
-    : null;
+  return view && target instanceof view.Element ? target.closest<HTMLElement>(selector) : null;
+}
+
+function closestAttribute(target: EventTarget | null, attribute: string): HTMLElement | null {
+  return closestMatching(target, `[${attribute}]`);
 }
 
 function ownedChild(parent: Element, attribute: string): HTMLElement | null {
@@ -596,75 +673,124 @@ function statusNode(
 
 interface SummaryPart {
   text: string;
+  /** What the part counts; the count of all Threads below has none. */
   activity?: "running" | "pending" | "unread";
 }
 
-/** The Web sidebar's summary: the count, then running and waiting work and unread results. */
+const SUMMARY_SEPARATOR = " · ";
+
+/**
+ * A collapsed row's summary, most urgent first: Threads waiting for the user, running work and
+ * unread results, then how many Threads there are in all. A narrow sidebar wraps it, so what
+ * needs the user stays at the start of the first line. A quiet tree shows its count alone.
+ */
 function summaryParts(
   count: number,
   activity: SidebarThreadTreeActivity,
   labels: SidebarThreadTreeLabels,
 ): SummaryPart[] {
-  const parts: SummaryPart[] = [{ text: labels.children(count) }];
-  if (activity.running > 0)
-    parts.push({ text: ` · ${labels.running(activity.running)}`, activity: "running" });
+  const parts: SummaryPart[] = [];
   if (activity.pending > 0)
-    parts.push({ text: ` · ${labels.pending(activity.pending)}`, activity: "pending" });
-  if (activity.unread > 0)
-    parts.push({ text: ` · ${labels.unread(activity.unread)}`, activity: "unread" });
+    parts.push({ text: labels.pending(activity.pending), activity: "pending" });
+  if (activity.running > 0)
+    parts.push({ text: labels.running(activity.running), activity: "running" });
+  if (activity.unread > 0) parts.push({ text: labels.unread(activity.unread), activity: "unread" });
+  if (parts.length === 0) return [{ text: labels.children(count) }];
+  parts.push({ text: labels.total(count) });
   return parts;
 }
 
-/** The expand button of a collapsed row's summary line. */
-function summaryButton(
+/** What the summary under a collapsed row is drawn from. */
+interface SummarySource {
+  threadId: string;
+  title: string;
+  descendants: number;
+  activity: SidebarThreadTreeActivity;
+  opens?: SidebarThreadTreeSummaryTargets | undefined;
+}
+
+/**
+ * The summary under a collapsed row. A button laid over the whole of it expands the row and reads
+ * the summary out. The waiting and unread segments are buttons of their own, above that one,
+ * which open the first Thread they count; the rest of the text is only shown.
+ */
+function summary(
   ownerDocument: Document,
-  node: {
-    threadId: string;
-    title: string;
-    descendants: number;
-    activity: SidebarThreadTreeActivity;
-  },
+  node: SummarySource,
   labels: SidebarThreadTreeLabels,
 ): HTMLElement {
-  const button = ownerDocument.createElement("button");
-  button.type = "button";
-  button.className = SIDEBAR_TREE_SUMMARY_CLASS;
-  button.setAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE, node.threadId);
-  button.setAttribute("aria-expanded", "false");
+  const box = ownerDocument.createElement("div");
+  box.className = SIDEBAR_TREE_SUMMARY_CLASS;
+  const expand = ownerDocument.createElement("button");
+  expand.type = "button";
+  expand.className = SIDEBAR_TREE_SUMMARY_EXPAND_CLASS;
+  expand.setAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE, node.threadId);
+  expand.setAttribute("aria-expanded", "false");
   const parts = summaryParts(node.descendants, node.activity, labels);
-  button.setAttribute(
+  expand.setAttribute(
     "aria-label",
-    labels.expandSummary(node.title, parts.map((part) => part.text).join("")),
+    labels.expandSummary(node.title, parts.map((part) => part.text).join(SUMMARY_SEPARATOR)),
   );
-  for (const part of parts) {
-    if (!part.activity) {
-      button.append(part.text);
-      continue;
-    }
+  box.append(expand);
+  // Text the expand button already reads out.
+  const shown = (text: string): HTMLElement => {
     const span = ownerDocument.createElement("span");
-    span.dataset.activity = part.activity;
-    span.textContent = part.text;
-    button.append(span);
+    span.setAttribute("aria-hidden", "true");
+    span.textContent = text;
+    return span;
+  };
+  const [only] = parts;
+  if (parts.length === 1 && only && !only.activity) {
+    box.append(shown(only.text));
+    return box;
   }
-  return button;
+  // Each segment is kept whole; a narrow sidebar wraps the line between them.
+  parts.forEach((part, index) => {
+    if (index > 0) box.append(shown(SUMMARY_SEPARATOR));
+    const target =
+      part.activity === "pending" || part.activity === "unread"
+        ? node.opens?.[part.activity]
+        : undefined;
+    let element: HTMLElement;
+    if (target && part.activity) {
+      const label = labels.openFirst(part.text, target.title, node.activity[part.activity]);
+      element = ownerDocument.createElement("button");
+      element.setAttribute("type", "button");
+      element.className = `${SIDEBAR_TREE_SUMMARY_PART_CLASS} ${SIDEBAR_TREE_SUMMARY_JUMP_CLASS}`;
+      element.setAttribute(SIDEBAR_TREE_JUMP_ATTRIBUTE, target.threadId);
+      element.setAttribute("aria-label", label);
+      element.title = label;
+      element.textContent = part.text;
+    } else {
+      element = shown(part.text);
+      element.className = SIDEBAR_TREE_SUMMARY_PART_CLASS;
+    }
+    if (part.activity) element.dataset.activity = part.activity;
+    box.append(element);
+  });
+  return box;
+}
+
+/** The expand button of the summary a press landed in: all of a summary but its jumps expands. */
+function summaryExpandOf(target: EventTarget | null): HTMLElement | null {
+  return (
+    closestMatching(target, `.${SIDEBAR_TREE_SUMMARY_CLASS}`)?.querySelector<HTMLElement>(
+      `:scope > [${SIDEBAR_TREE_EXPAND_ATTRIBUTE}]`,
+    ) ?? null
+  );
 }
 
 /** The line under a collapsed codexhost row: part of that row's block. */
 function summaryLine(
   ownerDocument: Document,
-  node: {
-    threadId: string;
-    title: string;
-    descendants: number;
-    activity: SidebarThreadTreeActivity;
-  },
+  node: SummarySource,
   labels: SidebarThreadTreeLabels,
 ): HTMLElement {
   const line = ownerDocument.createElement("div");
   line.className = SIDEBAR_TREE_SUMMARY_LINE_CLASS;
   line.setAttribute(SIDEBAR_TREE_SUMMARY_ATTRIBUTE, node.threadId);
   line.setAttribute(SIDEBAR_TREE_KEY_ATTRIBUTE, `summary:${node.threadId}`);
-  line.append(summaryButton(ownerDocument, node, labels));
+  line.append(summary(ownerDocument, node, labels));
   return line;
 }
 
@@ -749,6 +875,54 @@ function branch(
   return { element, children };
 }
 
+/** How the guides of a group of children in the open Thread's tree are drawn. */
+type Tone = "dim" | "full";
+
+/** The Thread of a branch's own row. */
+function branchThread(branch: Element): string | null {
+  return (
+    branch
+      .querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
+      ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? null
+  );
+}
+
+/**
+ * Marks the tree of `view` from `group`, the children of its root, down, when the open Thread is
+ * in it. Every group of children takes its tone: `full` below the open Thread, `dim` elsewhere. In
+ * every group on the way from the root down to the open Thread, the branches above the one the way
+ * turns into, which it passes, that one, and the group itself are marked. The way ends at the open
+ * Thread, or, while a Thread above it is collapsed, at the deepest Thread on it the tree shows.
+ * `target` takes the marks of `group` itself: the element that holds, or will hold, its branches.
+ */
+function markTree(group: Element, target: Element, view: SidebarThreadTreeView): void {
+  target.removeAttribute(SIDEBAR_TREE_TONE_ATTRIBUTE);
+  target.removeAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE);
+  if (!view.root.way) return;
+  // The Threads on the way that the tree shows, and the open one when it shows it.
+  const way = new Set(view.nodes.filter((node) => node.way).map((node) => node.threadId));
+  const open = view.nodes.find((node) => node.current)?.threadId;
+  const visit = (holder: Element, marked: Element, tone: Tone): void => {
+    marked.setAttribute(SIDEBAR_TREE_TONE_ATTRIBUTE, tone);
+    const branches = [...holder.children].filter((child) =>
+      child.classList.contains(SIDEBAR_TREE_BRANCH_CLASS),
+    );
+    // Below the open Thread, the way has ended.
+    const turn =
+      tone === "dim" ? branches.findIndex((branch) => way.has(branchThread(branch) ?? "")) : -1;
+    if (turn >= 0) marked.setAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE, "");
+    branches.forEach((branch, index) => {
+      if (index < turn) branch.setAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE, "pass");
+      else if (index === turn) branch.setAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE, "turn");
+      const children = branch.querySelector(`:scope > .${SIDEBAR_TREE_CHILDREN_CLASS}`);
+      if (!children) return;
+      const below = tone === "full" || (index === turn && branchThread(branch) === open);
+      visit(children, children, below ? "full" : "dim");
+    });
+  };
+  visit(group, target, view.root.current ? "full" : "dim");
+}
+
 /** Nests the planner's display-order nodes into branches under `group` (children of depth 0). */
 function fillChildren(
   ownerDocument: Document,
@@ -772,16 +946,18 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
     view.expanded,
     view.descendants,
     view.activity,
+    view.opens,
     withRoot
       ? [
           view.root.title,
           view.root.agent,
           view.root.current,
+          view.root.way,
           view.status,
           view.unread,
           view.root.harness.signature,
         ]
-      : view.root.title,
+      : [view.root.title, view.root.current, view.root.way],
     view.nodes.map((node) => [
       node.threadId,
       node.depth,
@@ -791,9 +967,11 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
       node.status,
       node.unread,
       node.current,
+      node.way,
       node.descendants,
       node.expanded,
       node.activity,
+      node.opens,
     ]),
   ];
 }
@@ -832,10 +1010,14 @@ function unitBranch(
       rollup: unit.rollup,
       activity: unit.activity,
       ...unit.root,
+      ...(unit.opens ? { opens: unit.opens } : {}),
     },
     labels,
   );
-  if (children) fillChildren(ownerDocument, children, unit.nodes, labels);
+  if (children) {
+    fillChildren(ownerDocument, children, unit.nodes, labels);
+    markTree(children, children, unit);
+  }
   if (place) element.setAttribute(SIDEBAR_TREE_RAIL_ATTRIBUTE, place);
   return element;
 }
@@ -848,6 +1030,112 @@ function focusToggleOf(scope: Element | null, threadId: string): void {
     toggle.focus({ preventScroll: true });
     return;
   }
+}
+
+/** The codexhost row of the first child of an expanded `row`. */
+function firstChildRow(row: HTMLElement): HTMLElement | null {
+  const children = row.parentElement?.querySelector(`:scope > .${SIDEBAR_TREE_CHILDREN_CLASS}`);
+  return (
+    children?.querySelector<HTMLElement>(
+      `:scope > .${SIDEBAR_TREE_BRANCH_CLASS} > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`,
+    ) ?? null
+  );
+}
+
+/** What takes focus for a Desktop row: the row itself, or else its main button. */
+function nativeFocusTarget(native: HTMLElement): HTMLElement | null {
+  if (native.hasAttribute("tabindex") || native.tabIndex >= 0) return native;
+  return native.querySelector<HTMLElement>(NATIVE_ROW_BUTTON_SELECTOR);
+}
+
+/**
+ * The row of `row`'s parent: the codexhost row of the branch it hangs in, or the Desktop root row
+ * whose own listitem holds the tree. Null for a row at the top of its tree.
+ */
+function parentRow(row: HTMLElement): HTMLElement | null {
+  const group = row.parentElement?.parentElement;
+  if (!group?.classList.contains(SIDEBAR_TREE_CHILDREN_CLASS)) return null;
+  const holder = group.parentElement;
+  if (holder?.classList.contains(SIDEBAR_TREE_BRANCH_CLASS))
+    return holder.querySelector<HTMLElement>(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`);
+  if (!group.hasAttribute(SIDEBAR_TREE_CHILDREN_ATTRIBUTE)) return null;
+  const native = holder?.querySelector<HTMLElement>(NATIVE_ROW_SELECTOR);
+  return native ? nativeFocusTarget(native) : null;
+}
+
+/**
+ * Where ← or → leads from a codexhost row, as in a tree view: → expands a collapsed row, then
+ * moves to its first child; ← collapses an expanded row, then moves to its parent's row.
+ * `"toggle"` expands or collapses the row itself; null leaves the key to Desktop.
+ */
+function arrowStep(
+  row: HTMLElement,
+  key: "ArrowLeft" | "ArrowRight",
+): "toggle" | HTMLElement | null {
+  const expanded = row.getAttribute("aria-expanded");
+  if (key === "ArrowRight") {
+    if (expanded === "false") return "toggle";
+    return expanded === "true" ? firstChildRow(row) : null;
+  }
+  return expanded === "true" ? "toggle" : parentRow(row);
+}
+
+/** A focused summary segment that opens a Thread, to find again once its summary changes. */
+interface FocusedJump {
+  /** The Thread whose summary the segment is in. */
+  owner: string;
+  activity: string;
+  /** The Thread it opens. */
+  target: string;
+  /** The keyboard put focus there, rather than a pointer press. */
+  keyboard: boolean;
+}
+
+function focusedJumpOf(active: Element | null): FocusedJump | null {
+  const jump = closestAttribute(active, SIDEBAR_TREE_JUMP_ATTRIBUTE);
+  const owner = closestAttribute(jump, SIDEBAR_TREE_SUMMARY_ATTRIBUTE)?.getAttribute(
+    SIDEBAR_TREE_SUMMARY_ATTRIBUTE,
+  );
+  const target = jump?.getAttribute(SIDEBAR_TREE_JUMP_ATTRIBUTE);
+  const activity = jump?.dataset.activity;
+  if (!jump || !owner || !target || !activity) return null;
+  let keyboard = true;
+  try {
+    keyboard = jump.matches(":focus-visible");
+  } catch {
+    // Without :focus-visible, focus follows as it does for the keyboard.
+  }
+  return { owner, activity, target, keyboard };
+}
+
+/**
+ * Puts focus back after the summary of a focused segment changed: on the same segment. Once that
+ * is gone, keyboard focus moves on to the row of the Thread it opened when the tree shows that
+ * Thread, else to the summary's expand button, else to its Thread's toggle. After a pointer press
+ * focus stays put, so the opened row keeps its state mark instead of showing its actions.
+ */
+function refocusJump(scope: Element, jump: FocusedJump): void {
+  const owned = (element: Element) =>
+    closestAttribute(element, SIDEBAR_TREE_SUMMARY_ATTRIBUTE)?.getAttribute(
+      SIDEBAR_TREE_SUMMARY_ATTRIBUTE,
+    ) === jump.owner;
+  const same = [...scope.querySelectorAll<HTMLElement>(`[${SIDEBAR_TREE_JUMP_ATTRIBUTE}]`)].find(
+    (segment) => segment.dataset.activity === jump.activity && owned(segment),
+  );
+  if (same) {
+    same.focus({ preventScroll: true });
+    return;
+  }
+  if (!jump.keyboard) return;
+  const next =
+    [...scope.querySelectorAll<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].find(
+      (row) => row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) === jump.target,
+    ) ??
+    [...scope.querySelectorAll<HTMLElement>(`[${SIDEBAR_TREE_EXPAND_ATTRIBUTE}]`)].find(
+      (expand) => expand.getAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE) === jump.owner,
+    );
+  if (next) next.focus({ preventScroll: true });
+  else focusToggleOf(scope.closest('[role="listitem"]') ?? scope, jump.owner);
 }
 
 /** Delegated handling for everything codexhost draws inside one container. */
@@ -941,18 +1229,32 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
           );
         return;
       }
+      // A summary segment opens the first Thread it counts; the tree then shows it as opened.
+      const jump = closestAttribute(event.target, SIDEBAR_TREE_JUMP_ATTRIBUTE);
+      if (jump) {
+        event.preventDefault();
+        const threadId = jump.getAttribute(SIDEBAR_TREE_JUMP_ATTRIBUTE);
+        if (threadId) handlers.open(threadId, jump);
+        return;
+      }
       const toggle = closestAttribute(event.target, SIDEBAR_TREE_TOGGLE_ATTRIBUTE);
       if (toggle) {
         event.preventDefault();
-        handlers.toggle(toggle.getAttribute(SIDEBAR_TREE_TOGGLE_ATTRIBUTE) ?? "", toggle);
+        handlers.toggle(
+          toggle.getAttribute(SIDEBAR_TREE_TOGGLE_ATTRIBUTE) ?? "",
+          toggle,
+          wholeTree(event),
+        );
         return;
       }
-      const expand = closestAttribute(event.target, SIDEBAR_TREE_EXPAND_ATTRIBUTE);
+      const expand =
+        closestAttribute(event.target, SIDEBAR_TREE_EXPAND_ATTRIBUTE) ??
+        summaryExpandOf(event.target);
       if (expand) {
         const threadId = expand.getAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE) ?? "";
         const focused = expand.ownerDocument.activeElement === expand;
         const scope = expand.closest('[role="listitem"]');
-        handlers.toggle(threadId, expand);
+        handlers.toggle(threadId, expand, wholeTree(event));
         if (focused) focusToggleOf(scope, threadId);
         return;
       }
@@ -984,6 +1286,21 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
           ?.open(row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? "", row);
         return;
       }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        // Arrows with Command, Control, Option or Shift are Desktop's.
+        if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+        const step = arrowStep(row, event.key);
+        if (!step) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // Drawn again after a toggle, the row keeps focus: `rebuild` finds it by its key.
+        if (step === "toggle")
+          currentHandlers
+            .get(container)
+            ?.toggle(row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? "", row);
+        else step.focus();
+        return;
+      }
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
       const rows = [...container.querySelectorAll<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)];
       const next = rows[rows.indexOf(row) + (event.key === "ArrowDown" ? 1 : -1)];
@@ -1002,6 +1319,7 @@ function rebuild(container: HTMLElement, presentation: string, build: () => Node
   container.setAttribute(PRESENTATION_ATTRIBUTE, presentation);
   const ownerDocument = container.ownerDocument;
   const active = ownerDocument.activeElement;
+  const focusedJump = active && container.contains(active) ? focusedJumpOf(active) : null;
   const focusedRow =
     active && container.contains(active)
       ? closestAttribute(active, SIDEBAR_TREE_KEY_ATTRIBUTE)
@@ -1017,6 +1335,10 @@ function rebuild(container: HTMLElement, presentation: string, build: () => Node
         ) ?? null)
       : null;
   container.replaceChildren(...build());
+  if (focusedJump) {
+    refocusJump(container, focusedJump);
+    return;
+  }
   if (focusedKey === null) {
     if (focusedExpand === null) return;
     for (const expand of container.querySelectorAll<HTMLElement>(
@@ -1062,7 +1384,7 @@ function createToggle(ownerDocument: Document, signal: AbortSignal): HTMLElement
       event.stopPropagation();
       const control = event.currentTarget as HTMLElement;
       const threadId = control.getAttribute(SIDEBAR_TREE_TOGGLE_ATTRIBUTE);
-      if (threadId) currentHandlers.get(control)?.toggle(threadId, control);
+      if (threadId) currentHandlers.get(control)?.toggle(threadId, control, wholeTree(event));
     },
     { signal },
   );
@@ -1132,6 +1454,7 @@ export function renderSidebarThreadTreeRoot(
   const metrics = metricsFor(api.id, row, item);
 
   let tree: HTMLElement | null = null;
+  let focusedJump: FocusedJump | null = null;
   if (view.descendants === 0) {
     clearNativeRoot(api, row, item);
   } else {
@@ -1142,10 +1465,14 @@ export function renderSidebarThreadTreeRoot(
     const attribute = view.expanded
       ? SIDEBAR_TREE_CHILDREN_ATTRIBUTE
       : SIDEBAR_TREE_SUMMARY_ATTRIBUTE;
-    ownedChild(
+    const leaving = ownedChild(
       item,
       view.expanded ? SIDEBAR_TREE_SUMMARY_ATTRIBUTE : SIDEBAR_TREE_CHILDREN_ATTRIBUTE,
-    )?.remove();
+    );
+    const active = ownerDocument.activeElement;
+    // A summary segment that opened a Thread leaves once the tree expands to show that Thread.
+    focusedJump = leaving && active && leaving.contains(active) ? focusedJumpOf(active) : null;
+    leaving?.remove();
     let container = ownedChild(item, attribute);
     if (!container) {
       container = ownerDocument.createElement("div");
@@ -1167,13 +1494,14 @@ export function renderSidebarThreadTreeRoot(
     rebuild(container, presentationOf(view, false, locale), () => {
       if (!view.expanded) {
         return [
-          summaryButton(
+          summary(
             ownerDocument,
             {
               threadId: view.threadId,
               title: view.root.title,
               descendants: view.descendants,
               activity: view.activity,
+              opens: view.opens,
             },
             labels,
           ),
@@ -1181,6 +1509,7 @@ export function renderSidebarThreadTreeRoot(
       }
       const holder = ownerDocument.createElement("div");
       fillChildren(ownerDocument, holder, view.nodes, labels);
+      markTree(holder, container, view);
       return [...holder.childNodes];
     });
     tree = container;
@@ -1221,6 +1550,7 @@ export function renderSidebarThreadTreeRoot(
   if (owned.some((element, index) => tail[index] !== element)) {
     for (const element of owned) api.dom.mount(element, item, "append");
   }
+  if (focusedJump) refocusJump(item, focusedJump);
   return true;
 }
 
@@ -1322,11 +1652,52 @@ export function setSidebarThreadTreeRowHidden(
   setMark(api, item, "hidden", hidden);
 }
 
+const PATH_COLOR_MARKS = PATH_COLORS.filter(
+  (color): color is MarkedPathColor => color !== "neutral",
+).map((color): PathColorMarkName => `path-${color}`);
+
+/**
+ * Puts the stylesheet that gives each path color mark its color (`src/path-color.ts`, shared with
+ * Web) in `ownerDocument`, for as long as the extension runs; the theme's accent is Desktop's.
+ */
+export function mountSidebarThreadTreePathColors(
+  api: DesktopExtensionApiV1,
+  ownerDocument: Document,
+): void {
+  const style = ownerDocument.createElement("style");
+  style.setAttribute(SIDEBAR_TREE_COLORS_ATTRIBUTE, "");
+  style.textContent = pathColorStyle(
+    (color) => markAttribute(api.id, `path-${color}`),
+    "var(--color-accent, #0285ff)",
+  );
+  api.dom.mount(style, ownerDocument.head ?? ownerDocument.documentElement);
+}
+
+/**
+ * Draws the way to the open Thread in `color` everywhere in `ownerDocument`, through one mark on
+ * the document that the stylesheet of `mountSidebarThreadTreePathColors` turns into the color;
+ * the default needs none.
+ */
+export function setSidebarThreadTreePathColor(
+  api: DesktopExtensionApiV1,
+  ownerDocument: Document,
+  color: PathColor,
+): void {
+  for (const name of PATH_COLOR_MARKS)
+    setMark(api, ownerDocument.documentElement, name, name === `path-${color}`);
+}
+
 /** Cancels active motion when tearing down. Mounted DOM and marks are reclaimed by the host. */
 export function clearSidebarThreadTree(api: DesktopExtensionApiV1, root: ParentNode): void {
   cancelSidebarThreadTreeMotion();
   if (!api.signal.aborted) {
-    const marks: SidebarTreeMarkName[] = ["hidden", "root-collapsed", "root-expanded", "anchor"];
+    const marks: SidebarTreeMarkName[] = [
+      "hidden",
+      "root-collapsed",
+      "root-expanded",
+      "anchor",
+      ...PATH_COLOR_MARKS,
+    ];
     for (const name of marks) {
       const attr = markAttribute(api.id, name);
       for (const item of root.querySelectorAll<HTMLElement>(`[${attr}]`)) {

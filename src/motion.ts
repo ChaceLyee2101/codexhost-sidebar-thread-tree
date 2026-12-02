@@ -11,6 +11,12 @@
  * Desktop animates a project list's height with its own curve, clipping what lies outside it, so
  * rows glide on that curve: rows inside the list then keep pace with the list and the projects
  * below it instead of being clipped while the list closes.
+ *
+ * The chevron of a toggle whose Thread was expanded or collapsed turns into its new direction on
+ * the same curve. Rows codexhost draws are rebuilt with their toggle, so a CSS transition could
+ * not turn theirs; one animation turns every toggle's chevron, a native row's included. A toggle
+ * that expands a whole tree at once also expands Threads whose rows were not drawn yet; their
+ * chevrons turn as well once drawn, from the direction their Thread's state gave them.
  */
 
 export const SIDEBAR_TREE_MOTION_ATTRIBUTE = "data-codexhost-sidebar-tree-motion";
@@ -22,6 +28,9 @@ const ROW_GLIDE_EASING = "cubic-bezier(0.19, 1, 0.22, 1)";
 const SCROLL_SELECTOR = "[data-app-action-sidebar-scroll]";
 const ROW_KEY_ATTRIBUTE = "data-codexhost-sidebar-tree-key";
 const ROW_SELECTOR = `[${ROW_KEY_ATTRIBUTE}^="row:"], [${ROW_KEY_ATTRIBUTE}^="summary:"]`;
+/** A Thread's expand or collapse button; its chevron points right, or down while expanded. */
+const TOGGLE_ATTRIBUTE = "data-codexhost-sidebar-tree-toggle";
+const CHEVRON_SELECTOR = ":scope > .cxh-tree-chevron";
 /** What a codexhost row inherits from its container; a clone outside it needs them inline. */
 const INHERITED_PROPERTIES = [
   "--cxh-icon-left",
@@ -50,6 +59,15 @@ export interface SidebarThreadTreeMotion {
   viewport: HTMLElement;
   rows: Map<string, RowPosition>;
   blocks: Map<HTMLElement, DOMRect>;
+  /**
+   * Whether each toggle in `item` was expanded, by its Thread; for a Thread the toggle changes
+   * that has no toggle drawn yet, whether that Thread was expanded.
+   */
+  toggles: Map<string, boolean>;
+}
+
+function isExpanded(toggle: Element): boolean {
+  return toggle.getAttribute("aria-expanded") === "true";
 }
 
 /**
@@ -88,8 +106,14 @@ function collectBlocks(
   out.set(element, element.getBoundingClientRect());
 }
 
-/** Records where things are before a toggle in `item`; null when nothing should animate. */
-export function captureSidebarThreadTreeMotion(item: HTMLElement): SidebarThreadTreeMotion | null {
+/**
+ * Records where things are before a toggle in `item`; null when nothing should animate.
+ * `changing` says, for each Thread the toggle expands or collapses, whether it is expanded now.
+ */
+export function captureSidebarThreadTreeMotion(
+  item: HTMLElement,
+  changing: ReadonlyMap<string, boolean> = new Map(),
+): SidebarThreadTreeMotion | null {
   const view = item.ownerDocument.defaultView;
   const viewport = item.closest<HTMLElement>(SCROLL_SELECTOR);
   if (
@@ -132,7 +156,14 @@ export function captureSidebarThreadTreeMotion(item: HTMLElement): SidebarThread
     for (let sibling = node.nextElementSibling; sibling; sibling = sibling.nextElementSibling)
       collectBlocks(sibling, view, blocks);
   }
-  return { item, viewport, rows, blocks };
+  // A level an Option-click expands below a collapsed Thread has no toggle drawn yet: it turns
+  // from where its state pointed it, as a drawn toggle turns from where it pointed.
+  const toggles = new Map<string, boolean>(changing);
+  for (const toggle of item.querySelectorAll(`[${TOGGLE_ATTRIBUTE}]`)) {
+    const threadId = toggle.getAttribute(TOGGLE_ATTRIBUTE);
+    if (threadId) toggles.set(threadId, isExpanded(toggle));
+  }
+  return { item, viewport, rows, blocks, toggles };
 }
 
 function move(
@@ -159,6 +190,19 @@ function glide(element: Element, from: DOMRect, to: DOMRect): void {
       { transform: `translate(${String(dx)}px, ${String(dy)}px)` },
       { transform: "translate(0, 0)" },
     ],
+    ROW_GLIDE_MS,
+    ROW_GLIDE_EASING,
+  );
+}
+
+/**
+ * Turns a chevron that now points down, or right, from where it pointed: down is a quarter turn
+ * clockwise from right, so it starts a quarter turn back and comes to rest as its CSS draws it.
+ */
+function turn(chevron: Element, expanded: boolean): void {
+  move(
+    chevron,
+    [{ transform: `rotate(${expanded ? "-90deg" : "90deg"})` }, { transform: "none" }],
     ROW_GLIDE_MS,
     ROW_GLIDE_EASING,
   );
@@ -210,7 +254,7 @@ export function playSidebarThreadTreeMotion(
   motion: SidebarThreadTreeMotion,
   mountOverlay?: (overlay: HTMLElement, viewport: HTMLElement) => void,
 ): void {
-  const { item, viewport, rows, blocks } = motion;
+  const { item, viewport, rows, blocks, toggles } = motion;
   // Moving rows were recorded where they appeared, so new motion starts from there.
   cancelSidebarThreadTreeMotion();
   if (!viewport.isConnected) return;
@@ -228,6 +272,12 @@ export function playSidebarThreadTreeMotion(
       if (before) glide(element, before.rect, rect);
       else if (!rows.has(ownerRowKey(key) ?? ""))
         move(element, [{ opacity: 0 }, { opacity: 1 }], ROW_FADE_MS);
+    }
+    for (const toggle of item.querySelectorAll(`[${TOGGLE_ATTRIBUTE}]`)) {
+      const expanded = isExpanded(toggle);
+      const was = toggles.get(toggle.getAttribute(TOGGLE_ATTRIBUTE) ?? "");
+      const chevron = toggle.querySelector(CHEVRON_SELECTOR);
+      if (chevron && was !== undefined && was !== expanded) turn(chevron, expanded);
     }
   }
   for (const [element, before] of blocks) {

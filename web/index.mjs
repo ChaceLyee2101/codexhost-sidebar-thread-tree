@@ -113,6 +113,7 @@ var MIRROR_KEY_ATTRIBUTE = "data-cxh-row-key";
 var GROUP_CLASS = "cxh-handoff";
 var UNIT_CLASS = "cxh-handoff-unit";
 var RAIL_ATTRIBUTE = "data-handoff";
+var DRAWN_STATE_ATTRIBUTE = "data-cxh-thread-status";
 var ROW_GAP_PX = 2;
 var ICON_PX = 14;
 function closestElement(target, selector) {
@@ -167,6 +168,24 @@ function layoutOffset(element) {
   }
   return { x, y };
 }
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function busyThreads(tree, handoffs) {
+  const busy = /* @__PURE__ */ new Map();
+  const nodes = tree.nodes;
+  if (!isRecord2(nodes)) return busy;
+  for (const threadId of Object.keys(handoffs.threads)) {
+    const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
+    const status = isRecord2(node) ? node.status : void 0;
+    if (status === "running" || status === "waiting") busy.set(threadId, status);
+  }
+  return busy;
+}
+function setAttribute(element, name, value) {
+  if (value === null) element.removeAttribute(name);
+  else if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+}
 function mirrorOf(native) {
   const copy = native.cloneNode(true);
   for (const mount of copy.querySelectorAll(MOUNT_SELECTOR)) mount.remove();
@@ -214,6 +233,8 @@ function activateWebHandoffs(api, options = {}) {
     }
   };
   let handoffs = EMPTY_HANDOFFS;
+  let busy = /* @__PURE__ */ new Map();
+  let activeThreadId = null;
   const openThread = (threadId) => {
     void api.navigate?.openThread(threadId).catch((error) => {
       if (!api.signal.aborted) console.warn("codexhost could not open the Thread", error);
@@ -445,15 +466,24 @@ function activateWebHandoffs(api, options = {}) {
     const minX = Number.isFinite(clip) ? clip - box.x + 1 : iconLeft - 30;
     const rail = handoffRail(iconLeft, minX);
     const iconCenter = iconBox.y + icon.offsetHeight / 2;
-    const set = (name, value) => {
-      if (container.style.getPropertyValue(name) !== value)
-        container.style.setProperty(name, value);
+    const set = (element, name, value) => {
+      if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
     };
-    set("--cxh-rail-x", `${String(rail.x)}px`);
-    set("--cxh-rail-w", `${String(rail.width)}px`);
-    set("--cxh-icon-cy", `${String(Math.round((iconCenter - rowTop) * 2) / 2)}px`);
-    if (group.mode === "root")
-      set("--cxh-rail-head", `${String(Math.max(0, Math.round((box.y - iconCenter) * 2) / 2))}px`);
+    const px = (value) => `${String(Math.round(value * 2) / 2)}px`;
+    set(container, "--cxh-rail-x", `${String(rail.x)}px`);
+    set(container, "--cxh-rail-w", `${String(rail.width)}px`);
+    set(container, "--cxh-icon-cy", px(iconCenter - rowTop));
+    if (group.mode === "root") set(container, "--cxh-rail-head", px(Math.max(0, box.y - iconCenter)));
+    for (const wrapper of group.wrappers.values()) {
+      const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+      const own = row?.querySelector(ICON_SELECTOR) ?? row;
+      if (own)
+        set(
+          wrapper,
+          "--cxh-icon-cy",
+          px(layoutOffset(own).y + own.offsetHeight / 2 - layoutOffset(wrapper).y)
+        );
+    }
   };
   const listIds = /* @__PURE__ */ new WeakMap();
   let nextListId = 0;
@@ -493,6 +523,13 @@ function activateWebHandoffs(api, options = {}) {
           const drawn = drawnBranch(unit.threadId, described);
           wrapper.replaceChildren(...drawn ? [drawn] : []);
           wrapper.dataset.native = "0";
+        }
+        const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+        if (row) {
+          const open = unit.threadId === activeThreadId;
+          setAttribute(row, "aria-selected", String(open));
+          setAttribute(row, "aria-current", open ? "page" : null);
+          setAttribute(row, DRAWN_STATE_ATTRIBUTE, busy.get(unit.threadId) ?? null);
         }
       }
       wrapper.dataset.signature = signature;
@@ -641,15 +678,34 @@ function activateWebHandoffs(api, options = {}) {
   const stopWatching = threads.watchTree((tree) => {
     if (disposed) return;
     const next = handoffsOfTree(tree);
-    if (sameHandoffs(next, handoffs)) return;
+    const nextBusy = busyThreads(tree, next);
+    if (sameHandoffs(next, handoffs) && JSON.stringify([...nextBusy]) === JSON.stringify([...busy]))
+      return;
     handoffs = next;
+    busy = nextBusy;
     scheduleApply();
   });
+  let stopSession;
+  const session = api.session;
+  if (typeof session?.getActive === "function" && typeof session.onChange === "function") {
+    try {
+      activeThreadId = session.getActive()?.id ?? null;
+      stopSession = session.onChange((active) => {
+        const threadId = active?.id ?? null;
+        if (disposed || threadId === activeThreadId) return;
+        activeThreadId = threadId;
+        scheduleApply();
+      });
+    } catch (error) {
+      if (!api.signal.aborted) console.warn("codexhost did not tell the open Thread", error);
+    }
+  }
   const timer = view.setInterval(scheduleApply, 6e4);
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     stopWatching();
+    stopSession?.();
     view.clearInterval(timer);
     if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
     observer.disconnect();
@@ -664,9 +720,330 @@ function activateWebHandoffs(api, options = {}) {
   return dispose;
 }
 
+// src/path-color.ts
+var PATH_COLOR_SETTING = "pathColor";
+var PATH_COLORS = [
+  "neutral",
+  "accent",
+  "purple",
+  "blue",
+  "cyan",
+  "green",
+  "amber",
+  "rose"
+];
+var PATH_COLOR_VALUES = {
+  purple: ["#751ed9", "#b377f8"],
+  blue: ["#2563eb", "#60a5fa"],
+  cyan: ["#0e7490", "#22d3ee"],
+  green: ["#15803d", "#4ade80"],
+  amber: ["#b45309", "#fbbf24"],
+  rose: ["#e11d48", "#fb7185"]
+};
+var PATH_DIM_SHARE = 35;
+function pathColorOf(values) {
+  const value = typeof values === "object" && values !== null ? values[PATH_COLOR_SETTING] : void 0;
+  return PATH_COLORS.find((color) => color === value) ?? "neutral";
+}
+function pathColorStyle(attribute, accent) {
+  return [
+    `:root {
+  --cxh-path-dim-share: ${String(PATH_DIM_SHARE)}%;
+}
+`,
+    ...PATH_COLORS.flatMap((color) => {
+      if (color === "neutral") return [];
+      const value = color === "accent" ? accent : `light-dark(${PATH_COLOR_VALUES[color][0]}, ${PATH_COLOR_VALUES[color][1]})`;
+      return [`[${attribute(color)}] {
+  --cxh-path-color: ${value};
+}
+`];
+    })
+  ].join("\n");
+}
+
+// src/web/path-web.ts
+var BRANCH_ATTRIBUTE = "data-thread-branch";
+var GUIDE_ATTRIBUTE = "data-thread-guide";
+var GUIDE_GROUP_SELECTOR = `[role="group"][${GUIDE_ATTRIBUTE}]`;
+var MOUNT_ATTRIBUTE2 = "data-cx-web-ext-mount";
+var MOUNT_SELECTOR2 = `[${MOUNT_ATTRIBUTE2}]`;
+var SIDEBAR_REGION_SELECTOR2 = '[data-cx-region="sidebar"]';
+var MIRROR_PLACE_ATTRIBUTE = "data-cxh-path";
+var MIRROR_TONE_ATTRIBUTE = "data-cxh-tone";
+var WEB_ACCENT = "var(--dsw-alias-state-business-primary, #0285ff)";
+var MAX_ANCESTRY = 64;
+var PLACE_MARKS = { group: "path", pass: "path-pass", turn: "path-turn" };
+var TONE_MARKS = { dim: "tone-dim", full: "tone-full" };
+function parentBranch(branch) {
+  const group = branch.parentElement;
+  const parent = group?.parentElement;
+  if (!group || !parent || group.getAttribute("role") !== "group") return null;
+  return parent.hasAttribute(BRANCH_ATTRIBUTE) ? parent : null;
+}
+function wayFrom(branch) {
+  const way = /* @__PURE__ */ new Map();
+  for (let current = branch, parent = parentBranch(current); parent; ) {
+    const group = current.parentElement;
+    if (group?.hasAttribute(GUIDE_ATTRIBUTE)) {
+      way.set(group, "group");
+      for (let above = current.previousElementSibling; above; above = above.previousElementSibling)
+        if (above.hasAttribute(BRANCH_ATTRIBUTE)) way.set(above, "pass");
+      way.set(current, "turn");
+    }
+    current = parent;
+    parent = parentBranch(current);
+  }
+  return way;
+}
+function repaintsGuide(branch, view) {
+  const guide = view.getComputedStyle(branch, "::before");
+  const read = (name) => (guide.getPropertyValue(name) || guide.getPropertyValue(`-webkit-${name}`)).trim();
+  const content = guide.getPropertyValue("content").trim();
+  const mask = read("mask-image");
+  return content !== "" && content !== "none" && content !== "normal" && /^linear-gradient\(/u.test(mask) && /\burl\(/u.test(mask) && /^1px\b/u.test(read("mask-size")) && view.getComputedStyle(branch).getPropertyValue("--dsh-thread-icon-center-y").trim() !== "";
+}
+var elementOf = (node) => node?.nodeType === 1 ? node : node?.parentElement ?? null;
+function marking(api, names, mirrorAttribute) {
+  const marked = /* @__PURE__ */ new Map();
+  const tagged = /* @__PURE__ */ new Map();
+  const mark = (element, value) => {
+    const current = marked.get(element);
+    if (current === value) return;
+    if (current) api.dom.unmark(element, names[current]);
+    if (value) {
+      api.dom.mark(element, names[value]);
+      marked.set(element, value);
+    } else {
+      marked.delete(element);
+    }
+  };
+  const tag = (element, value) => {
+    if (value) {
+      if (element.getAttribute(mirrorAttribute) !== value)
+        element.setAttribute(mirrorAttribute, value);
+      tagged.set(element, value);
+    } else {
+      element.removeAttribute(mirrorAttribute);
+      tagged.delete(element);
+    }
+  };
+  return {
+    /** Gives every element of `next` its value, and takes it away from every other one. */
+    show(next) {
+      for (const element of [...marked.keys()]) if (!next.has(element)) mark(element, null);
+      for (const element of [...tagged.keys()]) if (!next.has(element)) tag(element, null);
+      for (const [element, value] of next) {
+        if (element.closest(MOUNT_SELECTOR2)) tag(element, value);
+        else mark(element, value);
+      }
+    },
+    /** Takes every mark away; after an abort, the host has taken its own away itself. */
+    clear(aborted) {
+      if (!aborted) for (const element of [...marked.keys()]) mark(element, null);
+      marked.clear();
+      for (const element of [...tagged.keys()]) tag(element, null);
+    }
+  };
+}
+function activateWebPath(api, options = {}) {
+  const root = options.root ?? document;
+  const view = root.defaultView ?? window;
+  const { session, storage } = api;
+  let disposed = false;
+  let openThreadId = null;
+  let parents = {};
+  let color = "neutral";
+  let scheduled = false;
+  let rafId;
+  let palette;
+  const places = marking(api, PLACE_MARKS, MIRROR_PLACE_ATTRIBUTE);
+  const tones = marking(api, TONE_MARKS, MIRROR_TONE_ATTRIBUTE);
+  const stops = [];
+  const warn = (message, error) => {
+    if (!disposed && !api.signal.aborted) console.warn(message, error);
+  };
+  const lineage = (branch) => {
+    const ids = [];
+    for (let current = branch; current; current = parentBranch(current))
+      ids.push(current.getAttribute(BRANCH_ATTRIBUTE) ?? "");
+    return ids;
+  };
+  const parentOf = (threadId) => {
+    const parent = Object.hasOwn(parents, threadId) ? parents[threadId] : void 0;
+    return typeof parent === "string" ? parent : void 0;
+  };
+  const reportedWay = (threadId) => {
+    const way = [threadId];
+    for (let parent = parentOf(threadId); parent !== void 0 && !way.includes(parent) && way.length <= MAX_ANCESTRY; parent = parentOf(parent))
+      way.push(parent);
+    return way;
+  };
+  const endsAt = (branch, way) => {
+    const threadId = branch.getAttribute(BRANCH_ATTRIBUTE);
+    if (threadId === openThreadId) return true;
+    const at = threadId === null ? -1 : way.indexOf(threadId);
+    if (at <= 0 || branch.querySelector(`:scope > [role="group"] > [${BRANCH_ATTRIBUTE}]`))
+      return false;
+    return lineage(branch).every((id, index) => way[at + index] === id);
+  };
+  const guidesOf = (top) => {
+    const mount = top.closest(MOUNT_SELECTOR2);
+    return [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter(
+      (group) => group.closest(MOUNT_SELECTOR2) === mount
+    );
+  };
+  const apply = () => {
+    scheduled = false;
+    rafId = void 0;
+    if (disposed || api.signal.aborted) return;
+    const way = /* @__PURE__ */ new Map();
+    const toned = /* @__PURE__ */ new Map();
+    if (openThreadId !== null && palette) {
+      const scope = root.querySelector(SIDEBAR_REGION_SELECTOR2) ?? root;
+      const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
+        const mount = branch.closest(MOUNT_SELECTOR2);
+        return !mount || mount.getAttribute(MOUNT_ATTRIBUTE2) === api.id;
+      });
+      const shown = branches.filter((branch) => branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId).map(lineage).reduce((deepest, ids) => ids.length > deepest.length ? ids : deepest, []);
+      const up = shown.length > 0 ? shown : reportedWay(openThreadId);
+      for (const branch of branches) {
+        if (!endsAt(branch, up)) continue;
+        for (const [element, place] of wayFrom(branch)) way.set(element, place);
+        let top = branch;
+        for (let parent = parentBranch(top); parent; parent = parentBranch(top)) top = parent;
+        const open = branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId;
+        for (const group of guidesOf(top))
+          toned.set(group, open && branch.contains(group) ? "full" : "dim");
+      }
+      const sample = [...toned.keys()].map((group) => group.querySelector(`:scope > [${BRANCH_ATTRIBUTE}]`)).find((branch) => branch !== null);
+      if (sample && !repaintsGuide(sample, view)) {
+        way.clear();
+        toned.clear();
+      }
+    }
+    places.show(way);
+    tones.show(toned);
+  };
+  const schedule = () => {
+    if (disposed || scheduled) return;
+    scheduled = true;
+    if (typeof view.requestAnimationFrame === "function")
+      rafId = view.requestAnimationFrame(apply);
+    else queueMicrotask(apply);
+  };
+  const touchesTree = (mutation) => {
+    if (mutation.type === "attributes") return true;
+    if (elementOf(mutation.target)?.closest(SIDEBAR_REGION_SELECTOR2)) return true;
+    return [...mutation.addedNodes, ...mutation.removedNodes].some(
+      (node) => node.nodeType === 1 && (node.matches(`[${BRANCH_ATTRIBUTE}], ${SIDEBAR_REGION_SELECTOR2}`) || node.querySelector(`[${BRANCH_ATTRIBUTE}]`) !== null)
+    );
+  };
+  const observer = new view.MutationObserver((mutations) => {
+    if (!disposed && mutations.some(touchesTree)) schedule();
+  });
+  observer.observe(root.documentElement, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE]
+  });
+  const showThread = (threadId) => {
+    if (threadId === openThreadId) return;
+    openThreadId = threadId;
+    schedule();
+  };
+  const showColor = (next) => {
+    if (disposed || api.signal.aborted || next === color) return;
+    const previous = color;
+    color = next;
+    if (previous !== "neutral") api.dom.unmark(root.documentElement, `path-${previous}`);
+    if (next !== "neutral") api.dom.mark(root.documentElement, `path-${next}`);
+  };
+  const mountPalette = () => {
+    try {
+      palette = api.dom.mount(root.head ?? root.documentElement);
+    } catch (error) {
+      warn("codexhost could not add the extension's path colors", error);
+    }
+    if (!palette) return;
+    const style = root.createElement("style");
+    style.textContent = pathColorStyle(
+      (picked) => `data-cx-ext-${api.id}-path-${picked}`,
+      WEB_ACCENT
+    );
+    palette.container.append(style);
+  };
+  mountPalette();
+  if (typeof session?.getActive === "function" && typeof session.onChange === "function") {
+    try {
+      stops.push(session.onChange((active) => showThread(active?.id ?? null)));
+      showThread(session.getActive()?.id ?? null);
+    } catch (error) {
+      warn("codexhost could not report the open Thread", error);
+    }
+  }
+  if (typeof api.threads?.watchTree === "function") {
+    try {
+      stops.push(
+        api.threads.watchTree((tree) => {
+          const reported = tree?.parents;
+          parents = typeof reported === "object" && reported !== null ? reported : {};
+          schedule();
+        })
+      );
+    } catch (error) {
+      warn("codexhost could not report the Thread tree", error);
+    }
+  }
+  if (typeof storage?.get === "function" && typeof storage.onChange === "function") {
+    let saved = false;
+    try {
+      stops.push(
+        storage.onChange((values) => {
+          saved = true;
+          showColor(pathColorOf(values));
+        })
+      );
+    } catch (error) {
+      warn("codexhost could not watch the extension's settings", error);
+    }
+    const read = storage.get;
+    new Promise((resolve) => resolve(read.call(storage))).then(
+      (values) => {
+        if (!saved) showColor(pathColorOf(values));
+      },
+      (error) => warn("codexhost could not read the extension's settings", error)
+    );
+  }
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    observer.disconnect();
+    if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
+    for (const stop of stops.splice(0)) {
+      try {
+        stop();
+      } catch {
+      }
+    }
+    places.clear(api.signal.aborted);
+    tones.clear(api.signal.aborted);
+    if (!api.signal.aborted && color !== "neutral")
+      api.dom.unmark(root.documentElement, `path-${color}`);
+    color = "neutral";
+    palette?.dispose();
+  };
+  api.track(dispose);
+  return dispose;
+}
+
 // src/web/index.ts
 function activate(api) {
-  return activateWebHandoffs(api);
+  const stops = [activateWebHandoffs(api), activateWebPath(api)];
+  return () => {
+    for (const stop of stops) stop();
+  };
 }
 export {
   activate

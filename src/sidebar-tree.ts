@@ -1,5 +1,6 @@
 import type {
   DesktopExtensionApiV1,
+  DesktopExtensionStorageApi,
   DesktopSidebarRow,
   DesktopThreadUnreadSnapshot,
   ThreadTreeNode,
@@ -7,19 +8,23 @@ import type {
   ThreadTreeStatus,
 } from "@codexhost/shared-contracts";
 import { handoffsOfTree, type HandoffLink } from "./handoff.js";
+import { delegationOrder, delegationTimesOfTree } from "./delegation.js";
 import {
   SIDEBAR_TREE_OWNED_SELECTOR,
   canRenderSidebarThreadTree,
   clearSidebarThreadTree,
   clearSidebarThreadTreeRow,
   measureSidebarThreadTreeRows,
+  mountSidebarThreadTreePathColors,
   renderSidebarThreadTreeRoot,
   renderSidebarThreadTreeVirtual,
+  setSidebarThreadTreePathColor,
   setSidebarThreadTreeRowHidden,
   type SidebarHarnessIcon,
   type SidebarThreadTreeDisplay,
   type SidebarThreadTreeHandlers,
   type SidebarThreadTreeLabels,
+  type SidebarThreadTreeSummaryTargets,
   type SidebarThreadTreeView,
 } from "./dom.js";
 import {
@@ -27,8 +32,12 @@ import {
   captureSidebarThreadTreeMotion,
   playSidebarThreadTreeMotion,
 } from "./motion.js";
+import { pathColorOf, type PathColor } from "./path-color.js";
 import {
   planSidebarThreadTree,
+  sidebarThreadTreeBranchesBelow,
+  sidebarThreadTreeWay,
+  type SidebarThreadTreeActivity,
   type SidebarThreadTreeRoot,
   type SidebarThreadTreeRowInput,
   type SidebarThreadTreeRowPlan,
@@ -88,10 +97,21 @@ export function sidebarThreadTreeLabels(locale: SidebarTreeLocale): SidebarThrea
       })[status],
     children: (count) => (chinese ? `${count} 个子会话` : `${count} child sessions`),
     running: (count) => (chinese ? `${count} 运行中` : `${count} running`),
-    pending: (count) => (chinese ? `${count} 待批准` : `${count} needs approval`),
+    // The word of a waiting row's own state: it may wait for an approval or for an answer.
+    pending: (count) => (chinese ? `${count} 待处理` : `${count} waiting`),
     unread: (count) => (chinese ? `${count} 未读` : `${count} unread`),
+    total: (count) => (chinese ? `共 ${count} 个` : `${count} total`),
     expandSummary: (title, summary) =>
       chinese ? `${title}，${summary}，展开` : `${title}, ${summary}, expand`,
+    // Starts with the segment as shown, so it can be named by what it says.
+    openFirst: (part, title, count) =>
+      chinese
+        ? count === 1
+          ? `${part}，打开「${title}」`
+          : `${part}，打开 ${count} 个中的第一个「${title}」`
+        : count === 1
+          ? `${part}, open “${title}”`
+          : `${part}, open the first of ${count}, “${title}”`,
     // Desktop's own name for the menu it opens.
     actions: chinese ? "聊天操作" : "Chat actions",
   };
@@ -223,9 +243,21 @@ export function activate(
   let snapshot: ThreadTreeSnapshot | undefined;
   /** Context handoffs of the latest snapshot. */
   let handoffLinks: readonly HandoffLink[] = [];
-  const expanded = readExpanded(storage);
+  /** Delegation times of the latest snapshot, by child Thread; none before codexhost reports them. */
+  let delegationTimes: ReadonlyMap<string, number> = new Map();
+  /** The Threads the user expanded, remembered when Desktop opens again. */
+  const remembered = readExpanded(storage);
+  /**
+   * The Threads expanded only to show the open Thread. They hold for this window and are never
+   * saved, so the sidebar does not stay expanded wherever the user has looked.
+   */
+  const revealed = new Set<string>();
+  const isExpanded = (threadId: string): boolean =>
+    remembered.has(threadId) || revealed.has(threadId);
   /** The open Thread whose ancestors were already expanded for it. */
   let expandedForThreadId: string | null = null;
+  /** The Threads of the latest pass, as the tree was laid out from them. */
+  let laidOut: ReadonlyMap<string, SidebarThreadTreeThread> = new Map();
   let applyScheduled = false;
   let rafId: number | undefined;
   const listIds = new WeakMap<Element, string>();
@@ -238,12 +270,15 @@ export function activate(
   /** The newest watch, and the one whose marks are shown. They differ while a new watch starts. */
   let currentWatch: UnreadWatch | null = null;
   let reportingWatch: UnreadWatch | null = null;
+  /** The color the way to the open Thread is drawn in, from the extension's settings. */
+  let pathColor: PathColor = "neutral";
+  let stopSettings: (() => void) | null = null;
 
   const saveExpanded = (): void => {
     try {
       storage?.setItem(
         SIDEBAR_THREAD_TREE_EXPANDED_KEY,
-        JSON.stringify([...expanded].slice(-MAX_REMEMBERED_EXPANDED)),
+        JSON.stringify([...remembered].slice(-MAX_REMEMBERED_EXPANDED)),
       );
     } catch {
       // The choice still holds for this window.
@@ -335,12 +370,31 @@ export function activate(
     }
   };
 
-  const toggle = (threadId: string, source: Element): void => {
+  const toggle = (threadId: string, source: Element, wholeTree = false): void => {
     if (disposed || api.signal.aborted) return;
+    // The whole tree is the one the user sees: every Thread below with Threads of its own
+    // follows `threadId`, so collapsing it all and expanding it again shows one level.
+    const changed = [threadId];
+    if (wholeTree && snapshot) {
+      const shown = { parents: snapshot.parents, threads: laidOut };
+      changed.push(...sidebarThreadTreeBranchesBelow(shown, threadId));
+    }
     const item = source.closest<HTMLElement>('[role="listitem"]');
-    const motion = item ? captureSidebarThreadTreeMotion(item) : null;
-    if (expanded.has(threadId)) expanded.delete(threadId);
-    else expanded.add(threadId);
+    // Every level that changes turns its arrow, one drawn only once expanded included.
+    const motion = item
+      ? captureSidebarThreadTreeMotion(item, new Map(changed.map((id) => [id, isExpanded(id)])))
+      : null;
+    // What the user expands is remembered, a revealed Thread included once it is collapsed and
+    // expanded again by hand; what the user collapses is no longer expanded either way.
+    const expand = !isExpanded(threadId);
+    for (const id of changed) {
+      if (expand) {
+        remembered.add(id);
+      } else {
+        remembered.delete(id);
+        revealed.delete(id);
+      }
+    }
     saveExpanded();
     // Laid out now, so the motion can start from the positions just recorded.
     apply();
@@ -491,11 +545,12 @@ export function activate(
 
     const current = openThreadId(rows);
     // Opening a Thread expands its ancestors once; they can be collapsed again afterwards.
+    // They are expanded for this window only and not remembered: only what the user expands is.
+    // They stay expanded after another Thread is opened, so rows never move under the pointer.
     // The Thread stays pending until the tree places it: it may be open before the tree is read.
     if (current === null || !Object.hasOwn(parents, current)) expandedForThreadId = null;
     else if (current !== expandedForThreadId) {
       expandedForThreadId = current;
-      let changed = false;
       const seen = new Set<string>([current]);
       for (
         let parentId: string | undefined = parents[current];
@@ -503,12 +558,8 @@ export function activate(
         parentId = Object.hasOwn(parents, parentId) ? parents[parentId] : undefined
       ) {
         seen.add(parentId);
-        if (!expanded.has(parentId)) {
-          expanded.add(parentId);
-          changed = true;
-        }
+        if (!isExpanded(parentId)) revealed.add(parentId);
       }
-      if (changed) saveExpanded();
     }
 
     // Rows of collapsed lists are left to Desktop until they are shown again.
@@ -536,16 +587,22 @@ export function activate(
         status: mapTreeStatus(node.status),
         archived: node.archived,
         deleted: isDeleted(threadId, node, rows),
-        order: 0,
+        // The newest delegation first; Threads without a delegation time keep their id order.
+        order: delegationOrder(delegationTimes, threadId),
         unread: unread.get(threadId) === true,
       });
     }
+    laidOut = threads;
+    // The open Thread's tree is drawn in the path color, at full strength along this way.
+    const way = new Set(
+      current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current),
+    );
     // codexhost puts both Threads of every handoff among the tree's nodes.
     const plans = planSidebarThreadTree({
       parents,
       threads,
       rows: planned,
-      expanded: (threadId) => expanded.has(threadId),
+      expanded: isExpanded,
       handoffs: handoffLinks,
     });
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
@@ -588,6 +645,19 @@ export function activate(
         agent: harnessId,
         harness,
         current: threadId === current,
+        way: way.has(threadId),
+      };
+    };
+    /** What a collapsed summary's waiting and unread segments open, with their rows' titles. */
+    const opensOf = (activity: SidebarThreadTreeActivity): SidebarThreadTreeSummaryTargets => {
+      const { firstPending, firstUnread } = activity;
+      return {
+        ...(firstPending === undefined
+          ? {}
+          : { pending: { threadId: firstPending, title: display(firstPending).title } }),
+        ...(firstUnread === undefined
+          ? {}
+          : { unread: { threadId: firstUnread, title: display(firstUnread).title } }),
       };
     };
     const viewOf = (
@@ -595,8 +665,13 @@ export function activate(
       handoff: readonly SidebarThreadTreeRoot[] = [],
     ): SidebarThreadTreeView => ({
       ...tree,
-      nodes: tree.nodes.map((node) => ({ ...node, ...display(node.threadId) })),
+      nodes: tree.nodes.map((node) => ({
+        ...node,
+        ...display(node.threadId),
+        opens: opensOf(node.activity),
+      })),
       root: display(tree.threadId),
+      opens: opensOf(tree.activity),
       ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
     });
     const locale = detectLocale(root);
@@ -716,11 +791,61 @@ export function activate(
     reportingWatch = null;
   };
 
+  const showPathColor = (color: PathColor): void => {
+    if (disposed || api.signal.aborted || color === pathColor) return;
+    pathColor = color;
+    setSidebarThreadTreePathColor(api, root, color);
+  };
+
+  /**
+   * Draws the way to the open Thread in the color the extension's settings pick. Desktop hands
+   * its scripts those settings next to this API and reports what its settings form saves. On a
+   * host without them, or when they cannot be read, the way keeps the guides' own color.
+   */
+  const watchSettings = (): void => {
+    const storage = (api as { readonly storage?: Partial<DesktopExtensionStorageApi> }).storage;
+    if (typeof storage?.get !== "function" || typeof storage.onChange !== "function") return;
+    // A save reported while the settings are still being read is newer than what they return.
+    let saved = false;
+    try {
+      stopSettings = storage.onChange((values) => {
+        saved = true;
+        showPathColor(pathColorOf(values));
+      });
+    } catch (error) {
+      if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
+    }
+    let reading: Promise<Record<string, unknown>>;
+    try {
+      reading = storage.get();
+    } catch (error) {
+      reading = Promise.reject(error);
+    }
+    reading.then(
+      (values) => {
+        if (!saved) showPathColor(pathColorOf(values));
+      },
+      (error: unknown) => {
+        if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
+      },
+    );
+  };
+
+  const stopSettingsWatch = (): void => {
+    try {
+      stopSettings?.();
+    } catch {
+      // The host is unloading the extension and reclaims the subscription itself.
+    }
+    stopSettings = null;
+  };
+
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
     cancelScheduledApply();
     stopUnreadWatches();
+    stopSettingsWatch();
     observer?.disconnect();
     clearSidebarThreadTree(api, root);
     lastTouchedRows.clear();
@@ -729,9 +854,13 @@ export function activate(
   api.track(() => {
     cancelScheduledApply();
     stopUnreadWatches();
+    stopSettingsWatch();
     observer?.disconnect();
     cancelSidebarThreadTreeMotion();
   });
+
+  mountSidebarThreadTreePathColors(api, root);
+  watchSettings();
 
   api.sidebar.observeRows((current) => {
     observedRows = current;
@@ -740,6 +869,7 @@ export function activate(
   api.threads.watchTree((current) => {
     snapshot = current;
     handoffLinks = handoffsOfTree(current).links;
+    delegationTimes = delegationTimesOfTree(current);
     watchUnread(Object.keys(current.nodes));
     apply();
   });

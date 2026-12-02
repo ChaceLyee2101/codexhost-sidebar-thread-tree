@@ -1,4 +1,8 @@
-import type { WebExtensionApi, WebExtensionMount } from "@codexhost/shared-contracts";
+import type {
+  ThreadTreeSnapshot,
+  WebExtensionApi,
+  WebExtensionMount,
+} from "@codexhost/shared-contracts";
 import {
   EMPTY_HANDOFFS,
   handoffChains,
@@ -25,6 +29,10 @@ import {
  * nowhere in the list (for example beyond "Show more") gets a row drawn after Web's rows from
  * what codexhost's Thread tree says of it; selecting it opens that Thread.
  *
+ * The Threads the newest one continues stand behind it: web.css sets their titles in a quieter
+ * color, except where one needs the user or is open. A mirror shows that as Web's own row does; a
+ * drawn row is marked from the Thread tree's state and from the Thread open in Web's main view.
+ *
  * The handoffs come from `api.threads.watchTree`, which codexhost Web offers from 0.29.0 on;
  * before that, the extension leaves Web's sidebar as it is.
  */
@@ -43,11 +51,27 @@ const MIRROR_KEY_ATTRIBUTE = "data-cxh-row-key";
 const GROUP_CLASS = "cxh-handoff";
 const UNIT_CLASS = "cxh-handoff-unit";
 const RAIL_ATTRIBUTE = "data-handoff";
+/** On a drawn row: the Thread tree says its Thread is running or waiting for the user. */
+const DRAWN_STATE_ATTRIBUTE = "data-cxh-thread-status";
 const ROW_GAP_PX = 2;
 /** Web's sidebar agent icons (`SessionHarnessIcon`). */
 const ICON_PX = 14;
 
 type Mark = "hidden" | "anchor";
+
+/** What the Thread tree says of a Thread that needs the user's attention. */
+type BusyState = "running" | "waiting";
+
+/**
+ * The main view's open Thread, which codexhost Web offers from 0.29.0 on, as it does
+ * `threads.watchTree`; the shared contracts leave it out.
+ */
+interface WebActiveSessionApi {
+  session?: {
+    getActive(): { readonly id: string } | null;
+    onChange(listener: (session: { readonly id: string } | null) => void): () => void;
+  };
+}
 
 interface Unit {
   threadId: string;
@@ -147,6 +171,28 @@ export function layoutOffset(element: HTMLElement): { x: number; y: number } {
   return { x, y };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The Threads of `handoffs` that the tree says are running or waiting, in a fixed order. */
+function busyThreads(tree: ThreadTreeSnapshot, handoffs: HandoffSnapshot): Map<string, BusyState> {
+  const busy = new Map<string, BusyState>();
+  const nodes: unknown = tree.nodes;
+  if (!isRecord(nodes)) return busy;
+  for (const threadId of Object.keys(handoffs.threads)) {
+    const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
+    const status = isRecord(node) ? node.status : undefined;
+    if (status === "running" || status === "waiting") busy.set(threadId, status);
+  }
+  return busy;
+}
+
+function setAttribute(element: Element, name: string, value: string | null): void {
+  if (value === null) element.removeAttribute(name);
+  else if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+}
+
 /** A deep copy of Web's branch that Web's own code does not take for one of its rows. */
 function mirrorOf(native: HTMLElement): HTMLElement {
   const copy = native.cloneNode(true) as HTMLElement;
@@ -205,6 +251,10 @@ export function activateWebHandoffs(
 
   /** The handoffs of the latest Thread tree. */
   let handoffs: HandoffSnapshot = EMPTY_HANDOFFS;
+  /** Their Threads the latest Thread tree says are running or waiting for the user. */
+  let busy = new Map<string, BusyState>();
+  /** The Thread open in Web's main view, when codexhost tells. */
+  let activeThreadId: string | null = null;
 
   const openThread = (threadId: string): void => {
     void api.navigate?.openThread(threadId).catch((error: unknown) => {
@@ -488,15 +538,26 @@ export function activateWebHandoffs(
     const minX = Number.isFinite(clip) ? clip - box.x + 1 : iconLeft - 30;
     const rail = handoffRail(iconLeft, minX);
     const iconCenter = iconBox.y + icon.offsetHeight / 2;
-    const set = (name: string, value: string) => {
-      if (container.style.getPropertyValue(name) !== value)
-        container.style.setProperty(name, value);
+    const set = (element: HTMLElement, name: string, value: string) => {
+      if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
     };
-    set("--cxh-rail-x", `${String(rail.x)}px`);
-    set("--cxh-rail-w", `${String(rail.width)}px`);
-    set("--cxh-icon-cy", `${String(Math.round((iconCenter - rowTop) * 2) / 2)}px`);
-    if (group.mode === "root")
-      set("--cxh-rail-head", `${String(Math.max(0, Math.round((box.y - iconCenter) * 2) / 2))}px`);
+    const px = (value: number) => `${String(Math.round(value * 2) / 2)}px`;
+    set(container, "--cxh-rail-x", `${String(rail.x)}px`);
+    set(container, "--cxh-rail-w", `${String(rail.width)}px`);
+    set(container, "--cxh-icon-cy", px(iconCenter - rowTop));
+    if (group.mode === "root") set(container, "--cxh-rail-head", px(Math.max(0, box.y - iconCenter)));
+    // Every Thread's segments end at its own icon: Web sets the icon of a collapsed parent higher
+    // where its summary line stands beside the title, as in its phone drawer.
+    for (const wrapper of group.wrappers.values()) {
+      const row = wrapper.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`);
+      const own = row?.querySelector<HTMLElement>(ICON_SELECTOR) ?? row;
+      if (own)
+        set(
+          wrapper,
+          "--cxh-icon-cy",
+          px(layoutOffset(own).y + own.offsetHeight / 2 - layoutOffset(wrapper).y),
+        );
+    }
   };
 
   const listIds = new WeakMap<Element, string>();
@@ -543,6 +604,14 @@ export function activateWebHandoffs(
           const drawn = drawnBranch(unit.threadId, described);
           wrapper.replaceChildren(...(drawn ? [drawn] : []));
           wrapper.dataset.native = "0";
+        }
+        // Open, running or waiting, as Web would mark the row if it showed one.
+        const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+        if (row) {
+          const open = unit.threadId === activeThreadId;
+          setAttribute(row, "aria-selected", String(open));
+          setAttribute(row, "aria-current", open ? "page" : null);
+          setAttribute(row, DRAWN_STATE_ATTRIBUTE, busy.get(unit.threadId) ?? null);
         }
       }
       wrapper.dataset.signature = signature;
@@ -724,10 +793,29 @@ export function activateWebHandoffs(
   const stopWatching = threads.watchTree((tree) => {
     if (disposed) return;
     const next = handoffsOfTree(tree);
-    if (sameHandoffs(next, handoffs)) return;
+    const nextBusy = busyThreads(tree, next);
+    if (sameHandoffs(next, handoffs) && JSON.stringify([...nextBusy]) === JSON.stringify([...busy]))
+      return;
     handoffs = next;
+    busy = nextBusy;
     scheduleApply();
   });
+  // A drawn row of the open Thread shows it open, as Web's own row of it would.
+  let stopSession: (() => void) | undefined;
+  const session = (api as WebExtensionApi & WebActiveSessionApi).session;
+  if (typeof session?.getActive === "function" && typeof session.onChange === "function") {
+    try {
+      activeThreadId = session.getActive()?.id ?? null;
+      stopSession = session.onChange((active) => {
+        const threadId = active?.id ?? null;
+        if (disposed || threadId === activeThreadId) return;
+        activeThreadId = threadId;
+        scheduleApply();
+      });
+    } catch (error) {
+      if (!api.signal.aborted) console.warn("codexhost did not tell the open Thread", error);
+    }
+  }
   // Drawn rows show a relative time; a pass a minute keeps it current.
   const timer = view.setInterval(scheduleApply, 60_000);
 
@@ -735,6 +823,7 @@ export function activateWebHandoffs(
     if (disposed) return;
     disposed = true;
     stopWatching();
+    stopSession?.();
     view.clearInterval(timer);
     if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);
     observer.disconnect();

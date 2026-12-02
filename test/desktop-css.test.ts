@@ -11,3 +11,23 @@ describe("desktop tree toggle CSS", () => {
     expect(toggleRule).toContain("pointer-events: auto;");
   });
 });
+
+describe("desktop summary CSS", () => {
+  it("wraps a narrow summary between its segments, never inside one", () => {
+    const css = readFileSync(new URL("../src/desktop.css", import.meta.url), "utf8");
+    const partRule = css.match(/\.cxh-tree-summary-part\s*\{([\s\S]*?)\}/u)?.[1];
+
+    expect(partRule).toContain("white-space: nowrap;");
+  });
+
+  it("keeps the segments that open a Thread clickable, and shows it on hover and focus", () => {
+    const css = readFileSync(new URL("../src/desktop.css", import.meta.url), "utf8");
+    const jumpRule = css.match(/\.cxh-tree-summary-jump\s*\{([\s\S]*?)\}/u)?.[1];
+
+    expect(jumpRule).toContain("all: unset;");
+    expect(jumpRule).toContain("pointer-events: auto;");
+    expect(jumpRule).toContain("white-space: nowrap;");
+    expect(css).toMatch(/\.cxh-tree-summary-jump:hover\s*\{/u);
+    expect(css).toMatch(/\.cxh-tree-summary-jump:focus-visible\s*\{/u);
+  });
+});

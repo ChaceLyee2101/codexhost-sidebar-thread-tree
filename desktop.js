@@ -97,6 +97,26 @@
     return { x: Math.round(x * 2) / 2, width: Math.round(width * 2) / 2 };
   }
 
+  // src/delegation.ts
+  var NO_DELEGATION_TIME = -1;
+  function isRecord2(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function delegationTimesOfTree(tree) {
+    const times = /* @__PURE__ */ new Map();
+    const delegations = tree?.delegations;
+    if (!tree || !isRecord2(delegations) || !isRecord2(tree.parents)) return times;
+    for (const [threadId, entry] of Object.entries(delegations)) {
+      if (!Object.hasOwn(tree.parents, threadId) || !isRecord2(entry)) continue;
+      const at = entry.createdAtMs;
+      if (typeof at === "number" && Number.isFinite(at) && at >= 0) times.set(threadId, at);
+    }
+    return times;
+  }
+  function delegationOrder(times, threadId) {
+    return times.get(threadId) ?? NO_DELEGATION_TIME;
+  }
+
   // src/motion.ts
   var SIDEBAR_TREE_MOTION_ATTRIBUTE = "data-codexhost-sidebar-tree-motion";
   var ROW_FADE_MS = 100;
@@ -105,6 +125,8 @@
   var SCROLL_SELECTOR = "[data-app-action-sidebar-scroll]";
   var ROW_KEY_ATTRIBUTE = "data-codexhost-sidebar-tree-key";
   var ROW_SELECTOR = `[${ROW_KEY_ATTRIBUTE}^="row:"], [${ROW_KEY_ATTRIBUTE}^="summary:"]`;
+  var TOGGLE_ATTRIBUTE = "data-codexhost-sidebar-tree-toggle";
+  var CHEVRON_SELECTOR = ":scope > .cxh-tree-chevron";
   var INHERITED_PROPERTIES = [
     "--cxh-icon-left",
     "--cxh-indent",
@@ -120,6 +142,9 @@
     "font-family",
     "color"
   ];
+  function isExpanded(toggle) {
+    return toggle.getAttribute("aria-expanded") === "true";
+  }
   function ownerRowKey(key) {
     return key.startsWith("summary:") ? `row:${key.slice("summary:".length)}` : null;
   }
@@ -137,7 +162,7 @@
     }
     out.set(element, element.getBoundingClientRect());
   }
-  function captureSidebarThreadTreeMotion(item) {
+  function captureSidebarThreadTreeMotion(item, changing = /* @__PURE__ */ new Map()) {
     const view = item.ownerDocument.defaultView;
     const viewport = item.closest(SCROLL_SELECTOR);
     if (!view || !viewport || typeof item.animate !== "function" || view.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
@@ -169,7 +194,12 @@
       for (let sibling = node.nextElementSibling; sibling; sibling = sibling.nextElementSibling)
         collectBlocks(sibling, view, blocks);
     }
-    return { item, viewport, rows, blocks };
+    const toggles = new Map(changing);
+    for (const toggle of item.querySelectorAll(`[${TOGGLE_ATTRIBUTE}]`)) {
+      const threadId = toggle.getAttribute(TOGGLE_ATTRIBUTE);
+      if (threadId) toggles.set(threadId, isExpanded(toggle));
+    }
+    return { item, viewport, rows, blocks, toggles };
   }
   function move(element, keyframes, duration, easing = "ease-out") {
     const animation = element.animate(keyframes, { duration, easing });
@@ -189,6 +219,14 @@
         { transform: `translate(${String(dx)}px, ${String(dy)}px)` },
         { transform: "translate(0, 0)" }
       ],
+      ROW_GLIDE_MS,
+      ROW_GLIDE_EASING
+    );
+  }
+  function turn(chevron2, expanded) {
+    move(
+      chevron2,
+      [{ transform: `rotate(${expanded ? "-90deg" : "90deg"})` }, { transform: "none" }],
       ROW_GLIDE_MS,
       ROW_GLIDE_EASING
     );
@@ -223,7 +261,7 @@
     exits.clear();
   }
   function playSidebarThreadTreeMotion(motion, mountOverlay) {
-    const { item, viewport, rows, blocks } = motion;
+    const { item, viewport, rows, blocks, toggles } = motion;
     cancelSidebarThreadTreeMotion();
     if (!viewport.isConnected) return;
     const bounds = viewport.getBoundingClientRect();
@@ -239,6 +277,12 @@
         if (before) glide(element, before.rect, rect);
         else if (!rows.has(ownerRowKey(key) ?? ""))
           move(element, [{ opacity: 0 }, { opacity: 1 }], ROW_FADE_MS);
+      }
+      for (const toggle of item.querySelectorAll(`[${TOGGLE_ATTRIBUTE}]`)) {
+        const expanded = isExpanded(toggle);
+        const was = toggles.get(toggle.getAttribute(TOGGLE_ATTRIBUTE) ?? "");
+        const chevron2 = toggle.querySelector(CHEVRON_SELECTOR);
+        if (chevron2 && was !== void 0 && was !== expanded) turn(chevron2, expanded);
       }
     }
     for (const [element, before] of blocks) {
@@ -305,6 +349,48 @@
     }
   }
 
+  // src/path-color.ts
+  var PATH_COLOR_SETTING = "pathColor";
+  var PATH_COLORS = [
+    "neutral",
+    "accent",
+    "purple",
+    "blue",
+    "cyan",
+    "green",
+    "amber",
+    "rose"
+  ];
+  var PATH_COLOR_VALUES = {
+    purple: ["#751ed9", "#b377f8"],
+    blue: ["#2563eb", "#60a5fa"],
+    cyan: ["#0e7490", "#22d3ee"],
+    green: ["#15803d", "#4ade80"],
+    amber: ["#b45309", "#fbbf24"],
+    rose: ["#e11d48", "#fb7185"]
+  };
+  var PATH_DIM_SHARE = 35;
+  function pathColorOf(values) {
+    const value = typeof values === "object" && values !== null ? values[PATH_COLOR_SETTING] : void 0;
+    return PATH_COLORS.find((color) => color === value) ?? "neutral";
+  }
+  function pathColorStyle(attribute, accent) {
+    return [
+      `:root {
+  --cxh-path-dim-share: ${String(PATH_DIM_SHARE)}%;
+}
+`,
+      ...PATH_COLORS.flatMap((color) => {
+        if (color === "neutral") return [];
+        const value = color === "accent" ? accent : `light-dark(${PATH_COLOR_VALUES[color][0]}, ${PATH_COLOR_VALUES[color][1]})`;
+        return [`[${attribute(color)}] {
+  --cxh-path-color: ${value};
+}
+`];
+      })
+    ].join("\n");
+  }
+
   // src/tree.ts
   var STATUS_PRIORITY = {
     pending: 0,
@@ -321,12 +407,11 @@
   }
   var SIDEBAR_THREAD_TREE_MAX_INDENT_DEPTH = 3;
   var MAX_ANCESTRY = 64;
-  function planSidebarThreadTree(input) {
-    const { threads } = input;
+  function indexSidebarThreadTree(parents, threads) {
     const ancestry = (threadId) => {
       const seen = /* @__PURE__ */ new Set([threadId]);
       let depth = 0;
-      for (let current = Object.hasOwn(input.parents, threadId) ? input.parents[threadId] : void 0; current !== void 0; current = Object.hasOwn(input.parents, current) ? input.parents[current] : void 0) {
+      for (let current = Object.hasOwn(parents, threadId) ? parents[threadId] : void 0; current !== void 0; current = Object.hasOwn(parents, current) ? parents[current] : void 0) {
         if (seen.has(current) || depth >= MAX_ANCESTRY) return null;
         seen.add(current);
         depth += 1;
@@ -335,22 +420,17 @@
     };
     const depths = /* @__PURE__ */ new Map();
     const parentOf = (threadId) => {
-      if (!Object.hasOwn(input.parents, threadId) || input.parents[threadId] === void 0)
-        return void 0;
+      if (!Object.hasOwn(parents, threadId) || parents[threadId] === void 0) return void 0;
       let depth = depths.get(threadId);
       if (depth === void 0) depths.set(threadId, depth = ancestry(threadId) ?? -1);
-      return depth < 0 ? void 0 : input.parents[threadId];
+      return depth < 0 ? void 0 : parents[threadId];
     };
     const showable = (threadId) => {
       const thread = threads.get(threadId);
       return thread !== void 0 && !thread.archived && thread.deleted !== true;
     };
-    const unreadOf = (threadId) => {
-      const thread = threads.get(threadId);
-      return thread?.unread === true && thread.status !== "running" && thread.status !== "pending";
-    };
     const childrenOf = /* @__PURE__ */ new Map();
-    for (const childId of Object.keys(input.parents)) {
+    for (const childId of Object.keys(parents)) {
       const parentId = parentOf(childId);
       if (parentId === void 0 || !showable(childId)) continue;
       let siblings = childrenOf.get(parentId);
@@ -362,6 +442,38 @@
         (left, right) => (threads.get(right)?.order ?? 0) - (threads.get(left)?.order ?? 0) || (left < right ? -1 : left > right ? 1 : 0)
       );
     }
+    return { parentOf, showable, childrenOf };
+  }
+  function sidebarThreadTreeBranchesBelow(input, threadId) {
+    const { childrenOf } = indexSidebarThreadTree(input.parents, input.threads);
+    const branches = [];
+    const visit = (parentId) => {
+      for (const childId of childrenOf.get(parentId) ?? []) {
+        if (!childrenOf.get(childId)?.length) continue;
+        branches.push(childId);
+        visit(childId);
+      }
+    };
+    visit(threadId);
+    return branches;
+  }
+  function sidebarThreadTreeWay(input, threadId) {
+    const { parentOf, showable } = indexSidebarThreadTree(input.parents, input.threads);
+    if (!showable(threadId)) return [];
+    const way = [threadId];
+    for (let parentId = parentOf(threadId); parentId !== void 0 && showable(parentId); ) {
+      way.push(parentId);
+      parentId = parentOf(parentId);
+    }
+    return way;
+  }
+  function planSidebarThreadTree(input) {
+    const { threads } = input;
+    const { parentOf, showable, childrenOf } = indexSidebarThreadTree(input.parents, threads);
+    const unreadOf = (threadId) => {
+      const thread = threads.get(threadId);
+      return thread?.unread === true && thread.status !== "running" && thread.status !== "pending";
+    };
     const topOf = (threadId) => {
       let current = threadId;
       for (let parentId = parentOf(current); parentId !== void 0; parentId = parentOf(current)) {
@@ -374,6 +486,8 @@
       let count = 0;
       let unread = 0;
       const statuses = [];
+      let firstPending;
+      let firstUnread;
       for (const childId of childrenOf.get(parentId) ?? []) {
         const status = threads.get(childId)?.status ?? "idle";
         const childUnread = unreadOf(childId);
@@ -392,12 +506,14 @@
         const below = walk(childId, depth + 1, emit && expanded, out);
         node.descendants = below.count;
         node.rollup = mostUrgentSidebarThreadStatus(below.statuses);
-        node.activity = activityOf(below.statuses, below.unread);
+        node.activity = activityOf(below);
         count += 1 + below.count;
         unread += Number(childUnread) + below.unread;
         statuses.push(status, ...below.statuses);
+        firstPending ??= status === "pending" ? childId : below.firstPending;
+        firstUnread ??= childUnread ? childId : below.firstUnread;
       }
-      return { count, statuses, unread };
+      return { count, statuses, unread, firstPending, firstUnread };
     };
     const trees = /* @__PURE__ */ new Map();
     const treeOf = (rootId) => {
@@ -405,15 +521,15 @@
       if (!tree) {
         const nodes = [];
         const expanded = input.expanded(rootId);
-        const { count, statuses, unread } = walk(rootId, 1, expanded, nodes);
+        const below = walk(rootId, 1, expanded, nodes);
         tree = {
           threadId: rootId,
           status: threads.get(rootId)?.status ?? "idle",
           unread: unreadOf(rootId),
-          descendants: count,
+          descendants: below.count,
           expanded,
-          rollup: mostUrgentSidebarThreadStatus(statuses),
-          activity: activityOf(statuses, unread),
+          rollup: mostUrgentSidebarThreadStatus(below.statuses),
+          activity: activityOf(below),
           nodes
         };
         trees.set(rootId, tree);
@@ -464,14 +580,20 @@
     }
     return plans;
   }
-  function activityOf(statuses, unread) {
+  function activityOf(below) {
     let running = 0;
     let pending = 0;
-    for (const status of statuses) {
+    for (const status of below.statuses) {
       if (status === "running") running += 1;
       else if (status === "pending") pending += 1;
     }
-    return { running, pending, unread };
+    return {
+      running,
+      pending,
+      unread: below.unread,
+      ...below.firstPending === void 0 ? {} : { firstPending: below.firstPending },
+      ...below.firstUnread === void 0 ? {} : { firstUnread: below.firstUnread }
+    };
   }
 
   // src/dom.ts
@@ -479,6 +601,9 @@
   var SIDEBAR_TREE_CHEVRON_CLASS = "cxh-tree-chevron";
   var SIDEBAR_TREE_SUMMARY_LINE_CLASS = "cxh-tree-summary-line";
   var SIDEBAR_TREE_SUMMARY_CLASS = "cxh-tree-summary";
+  var SIDEBAR_TREE_SUMMARY_PART_CLASS = "cxh-tree-summary-part";
+  var SIDEBAR_TREE_SUMMARY_EXPAND_CLASS = "cxh-tree-summary-expand";
+  var SIDEBAR_TREE_SUMMARY_JUMP_CLASS = "cxh-tree-summary-jump";
   var SIDEBAR_TREE_CHILDREN_CLASS = "cxh-tree-children";
   var SIDEBAR_TREE_BRANCH_CLASS = "cxh-tree-branch";
   var SIDEBAR_TREE_ROW_CLASS = "cxh-tree-row";
@@ -493,6 +618,7 @@
   var SIDEBAR_TREE_ICON_PX = 14;
   var SIDEBAR_TREE_TOGGLE_ATTRIBUTE = "data-codexhost-sidebar-tree-toggle";
   var SIDEBAR_TREE_EXPAND_ATTRIBUTE = "data-codexhost-sidebar-tree-expand";
+  var SIDEBAR_TREE_JUMP_ATTRIBUTE = "data-codexhost-sidebar-tree-jump";
   var SIDEBAR_TREE_SUMMARY_ATTRIBUTE = "data-codexhost-sidebar-tree-summary";
   var SIDEBAR_TREE_CHILDREN_ATTRIBUTE = "data-codexhost-sidebar-tree-children";
   var SIDEBAR_TREE_VIRTUAL_ATTRIBUTE = "data-codexhost-sidebar-tree-virtual";
@@ -503,17 +629,22 @@
   var SIDEBAR_TREE_HANDOFF_ATTRIBUTE = "data-codexhost-sidebar-tree-handoff";
   var SIDEBAR_TREE_RAIL_ATTRIBUTE = "data-handoff";
   var SIDEBAR_TREE_RAIL_HEAD_ATTRIBUTE = "data-handoff-head";
+  var SIDEBAR_TREE_PATH_ATTRIBUTE = "data-path";
+  var SIDEBAR_TREE_TONE_ATTRIBUTE = "data-tone";
+  var SIDEBAR_TREE_COLORS_ATTRIBUTE = "data-codexhost-sidebar-tree-colors";
   var SIDEBAR_TREE_OWNED_SELECTOR = [
     SIDEBAR_TREE_TOGGLE_ATTRIBUTE,
     SIDEBAR_TREE_SUMMARY_ATTRIBUTE,
     SIDEBAR_TREE_CHILDREN_ATTRIBUTE,
     SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
     SIDEBAR_TREE_HANDOFF_ATTRIBUTE,
-    SIDEBAR_TREE_MOTION_ATTRIBUTE
+    SIDEBAR_TREE_MOTION_ATTRIBUTE,
+    SIDEBAR_TREE_COLORS_ATTRIBUTE
   ].map((name) => `[${name}]`).join(", ");
   var SVG_NAMESPACE = "http://www.w3.org/2000/svg";
   var PRESENTATION_ATTRIBUTE = "data-codexhost-sidebar-tree-presentation";
   var NATIVE_ROW_SELECTOR = "[data-app-action-sidebar-thread-row]";
+  var NATIVE_ROW_BUTTON_SELECTOR = "[data-interactive-row-button]";
   var NATIVE_ACTION_SELECTOR = "button[aria-label]:not([data-interactive-row-button])";
   var NATIVE_TITLE_SELECTOR = "[data-thread-title]";
   var AGENT_ICON_SELECTOR = "[data-codexhost-sidebar-agent-icon]";
@@ -558,9 +689,15 @@
   function setVariable(element, name, value) {
     if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
   }
-  function closestAttribute(target, attribute) {
+  function wholeTree(event) {
+    return event.altKey && event.detail > 0;
+  }
+  function closestMatching(target, selector) {
     const view = target?.ownerDocument?.defaultView;
-    return view && target instanceof view.Element ? target.closest(`[${attribute}]`) : null;
+    return view && target instanceof view.Element ? target.closest(selector) : null;
+  }
+  function closestAttribute(target, attribute) {
+    return closestMatching(target, `[${attribute}]`);
   }
   function ownedChild(parent, attribute) {
     for (const child of parent.children) {
@@ -854,45 +991,76 @@
     if (status === "running") node.append(spinner(ownerDocument));
     return node;
   }
+  var SUMMARY_SEPARATOR = " \xB7 ";
   function summaryParts(count, activity, labels) {
-    const parts = [{ text: labels.children(count) }];
-    if (activity.running > 0)
-      parts.push({ text: ` \xB7 ${labels.running(activity.running)}`, activity: "running" });
+    const parts = [];
     if (activity.pending > 0)
-      parts.push({ text: ` \xB7 ${labels.pending(activity.pending)}`, activity: "pending" });
-    if (activity.unread > 0)
-      parts.push({ text: ` \xB7 ${labels.unread(activity.unread)}`, activity: "unread" });
+      parts.push({ text: labels.pending(activity.pending), activity: "pending" });
+    if (activity.running > 0)
+      parts.push({ text: labels.running(activity.running), activity: "running" });
+    if (activity.unread > 0) parts.push({ text: labels.unread(activity.unread), activity: "unread" });
+    if (parts.length === 0) return [{ text: labels.children(count) }];
+    parts.push({ text: labels.total(count) });
     return parts;
   }
-  function summaryButton(ownerDocument, node, labels) {
-    const button = ownerDocument.createElement("button");
-    button.type = "button";
-    button.className = SIDEBAR_TREE_SUMMARY_CLASS;
-    button.setAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE, node.threadId);
-    button.setAttribute("aria-expanded", "false");
+  function summary(ownerDocument, node, labels) {
+    const box = ownerDocument.createElement("div");
+    box.className = SIDEBAR_TREE_SUMMARY_CLASS;
+    const expand = ownerDocument.createElement("button");
+    expand.type = "button";
+    expand.className = SIDEBAR_TREE_SUMMARY_EXPAND_CLASS;
+    expand.setAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE, node.threadId);
+    expand.setAttribute("aria-expanded", "false");
     const parts = summaryParts(node.descendants, node.activity, labels);
-    button.setAttribute(
+    expand.setAttribute(
       "aria-label",
-      labels.expandSummary(node.title, parts.map((part) => part.text).join(""))
+      labels.expandSummary(node.title, parts.map((part) => part.text).join(SUMMARY_SEPARATOR))
     );
-    for (const part of parts) {
-      if (!part.activity) {
-        button.append(part.text);
-        continue;
-      }
+    box.append(expand);
+    const shown = (text) => {
       const span = ownerDocument.createElement("span");
-      span.dataset.activity = part.activity;
-      span.textContent = part.text;
-      button.append(span);
+      span.setAttribute("aria-hidden", "true");
+      span.textContent = text;
+      return span;
+    };
+    const [only] = parts;
+    if (parts.length === 1 && only && !only.activity) {
+      box.append(shown(only.text));
+      return box;
     }
-    return button;
+    parts.forEach((part, index) => {
+      if (index > 0) box.append(shown(SUMMARY_SEPARATOR));
+      const target = part.activity === "pending" || part.activity === "unread" ? node.opens?.[part.activity] : void 0;
+      let element;
+      if (target && part.activity) {
+        const label = labels.openFirst(part.text, target.title, node.activity[part.activity]);
+        element = ownerDocument.createElement("button");
+        element.setAttribute("type", "button");
+        element.className = `${SIDEBAR_TREE_SUMMARY_PART_CLASS} ${SIDEBAR_TREE_SUMMARY_JUMP_CLASS}`;
+        element.setAttribute(SIDEBAR_TREE_JUMP_ATTRIBUTE, target.threadId);
+        element.setAttribute("aria-label", label);
+        element.title = label;
+        element.textContent = part.text;
+      } else {
+        element = shown(part.text);
+        element.className = SIDEBAR_TREE_SUMMARY_PART_CLASS;
+      }
+      if (part.activity) element.dataset.activity = part.activity;
+      box.append(element);
+    });
+    return box;
+  }
+  function summaryExpandOf(target) {
+    return closestMatching(target, `.${SIDEBAR_TREE_SUMMARY_CLASS}`)?.querySelector(
+      `:scope > [${SIDEBAR_TREE_EXPAND_ATTRIBUTE}]`
+    ) ?? null;
   }
   function summaryLine(ownerDocument, node, labels) {
     const line = ownerDocument.createElement("div");
     line.className = SIDEBAR_TREE_SUMMARY_LINE_CLASS;
     line.setAttribute(SIDEBAR_TREE_SUMMARY_ATTRIBUTE, node.threadId);
     line.setAttribute(SIDEBAR_TREE_KEY_ATTRIBUTE, `summary:${node.threadId}`);
-    line.append(summaryButton(ownerDocument, node, labels));
+    line.append(summary(ownerDocument, node, labels));
     return line;
   }
   function treeRow(ownerDocument, node, labels) {
@@ -952,6 +1120,33 @@
     element.append(children);
     return { element, children };
   }
+  function branchThread(branch2) {
+    return branch2.querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? null;
+  }
+  function markTree(group, target, view) {
+    target.removeAttribute(SIDEBAR_TREE_TONE_ATTRIBUTE);
+    target.removeAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE);
+    if (!view.root.way) return;
+    const way = new Set(view.nodes.filter((node) => node.way).map((node) => node.threadId));
+    const open = view.nodes.find((node) => node.current)?.threadId;
+    const visit = (holder, marked, tone) => {
+      marked.setAttribute(SIDEBAR_TREE_TONE_ATTRIBUTE, tone);
+      const branches = [...holder.children].filter(
+        (child) => child.classList.contains(SIDEBAR_TREE_BRANCH_CLASS)
+      );
+      const turn2 = tone === "dim" ? branches.findIndex((branch2) => way.has(branchThread(branch2) ?? "")) : -1;
+      if (turn2 >= 0) marked.setAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE, "");
+      branches.forEach((branch2, index) => {
+        if (index < turn2) branch2.setAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE, "pass");
+        else if (index === turn2) branch2.setAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE, "turn");
+        const children = branch2.querySelector(`:scope > .${SIDEBAR_TREE_CHILDREN_CLASS}`);
+        if (!children) return;
+        const below = tone === "full" || index === turn2 && branchThread(branch2) === open;
+        visit(children, children, below ? "full" : "dim");
+      });
+    };
+    visit(group, target, view.root.current ? "full" : "dim");
+  }
   function fillChildren(ownerDocument, group, nodes, labels) {
     const groups = [group];
     for (const node of nodes) {
@@ -968,14 +1163,16 @@
       view.expanded,
       view.descendants,
       view.activity,
+      view.opens,
       withRoot ? [
         view.root.title,
         view.root.agent,
         view.root.current,
+        view.root.way,
         view.status,
         view.unread,
         view.root.harness.signature
-      ] : view.root.title,
+      ] : [view.root.title, view.root.current, view.root.way],
       view.nodes.map((node) => [
         node.threadId,
         node.depth,
@@ -985,9 +1182,11 @@
         node.status,
         node.unread,
         node.current,
+        node.way,
         node.descendants,
         node.expanded,
-        node.activity
+        node.activity,
+        node.opens
       ])
     ];
   }
@@ -1013,11 +1212,15 @@
         expanded: unit.expanded,
         rollup: unit.rollup,
         activity: unit.activity,
-        ...unit.root
+        ...unit.root,
+        ...unit.opens ? { opens: unit.opens } : {}
       },
       labels
     );
-    if (children) fillChildren(ownerDocument, children, unit.nodes, labels);
+    if (children) {
+      fillChildren(ownerDocument, children, unit.nodes, labels);
+      markTree(children, children, unit);
+    }
     if (place) element.setAttribute(SIDEBAR_TREE_RAIL_ATTRIBUTE, place);
     return element;
   }
@@ -1028,6 +1231,69 @@
       toggle.focus({ preventScroll: true });
       return;
     }
+  }
+  function firstChildRow(row) {
+    const children = row.parentElement?.querySelector(`:scope > .${SIDEBAR_TREE_CHILDREN_CLASS}`);
+    return children?.querySelector(
+      `:scope > .${SIDEBAR_TREE_BRANCH_CLASS} > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`
+    ) ?? null;
+  }
+  function nativeFocusTarget(native) {
+    if (native.hasAttribute("tabindex") || native.tabIndex >= 0) return native;
+    return native.querySelector(NATIVE_ROW_BUTTON_SELECTOR);
+  }
+  function parentRow(row) {
+    const group = row.parentElement?.parentElement;
+    if (!group?.classList.contains(SIDEBAR_TREE_CHILDREN_CLASS)) return null;
+    const holder = group.parentElement;
+    if (holder?.classList.contains(SIDEBAR_TREE_BRANCH_CLASS))
+      return holder.querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`);
+    if (!group.hasAttribute(SIDEBAR_TREE_CHILDREN_ATTRIBUTE)) return null;
+    const native = holder?.querySelector(NATIVE_ROW_SELECTOR);
+    return native ? nativeFocusTarget(native) : null;
+  }
+  function arrowStep(row, key) {
+    const expanded = row.getAttribute("aria-expanded");
+    if (key === "ArrowRight") {
+      if (expanded === "false") return "toggle";
+      return expanded === "true" ? firstChildRow(row) : null;
+    }
+    return expanded === "true" ? "toggle" : parentRow(row);
+  }
+  function focusedJumpOf(active) {
+    const jump = closestAttribute(active, SIDEBAR_TREE_JUMP_ATTRIBUTE);
+    const owner = closestAttribute(jump, SIDEBAR_TREE_SUMMARY_ATTRIBUTE)?.getAttribute(
+      SIDEBAR_TREE_SUMMARY_ATTRIBUTE
+    );
+    const target = jump?.getAttribute(SIDEBAR_TREE_JUMP_ATTRIBUTE);
+    const activity = jump?.dataset.activity;
+    if (!jump || !owner || !target || !activity) return null;
+    let keyboard = true;
+    try {
+      keyboard = jump.matches(":focus-visible");
+    } catch {
+    }
+    return { owner, activity, target, keyboard };
+  }
+  function refocusJump(scope, jump) {
+    const owned = (element) => closestAttribute(element, SIDEBAR_TREE_SUMMARY_ATTRIBUTE)?.getAttribute(
+      SIDEBAR_TREE_SUMMARY_ATTRIBUTE
+    ) === jump.owner;
+    const same = [...scope.querySelectorAll(`[${SIDEBAR_TREE_JUMP_ATTRIBUTE}]`)].find(
+      (segment) => segment.dataset.activity === jump.activity && owned(segment)
+    );
+    if (same) {
+      same.focus({ preventScroll: true });
+      return;
+    }
+    if (!jump.keyboard) return;
+    const next = [...scope.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].find(
+      (row) => row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) === jump.target
+    ) ?? [...scope.querySelectorAll(`[${SIDEBAR_TREE_EXPAND_ATTRIBUTE}]`)].find(
+      (expand) => expand.getAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE) === jump.owner
+    );
+    if (next) next.focus({ preventScroll: true });
+    else focusToggleOf(scope.closest('[role="listitem"]') ?? scope, jump.owner);
   }
   function wireContainer(container, signal) {
     isolate(container, signal);
@@ -1102,18 +1368,29 @@
             );
           return;
         }
+        const jump = closestAttribute(event.target, SIDEBAR_TREE_JUMP_ATTRIBUTE);
+        if (jump) {
+          event.preventDefault();
+          const threadId2 = jump.getAttribute(SIDEBAR_TREE_JUMP_ATTRIBUTE);
+          if (threadId2) handlers.open(threadId2, jump);
+          return;
+        }
         const toggle = closestAttribute(event.target, SIDEBAR_TREE_TOGGLE_ATTRIBUTE);
         if (toggle) {
           event.preventDefault();
-          handlers.toggle(toggle.getAttribute(SIDEBAR_TREE_TOGGLE_ATTRIBUTE) ?? "", toggle);
+          handlers.toggle(
+            toggle.getAttribute(SIDEBAR_TREE_TOGGLE_ATTRIBUTE) ?? "",
+            toggle,
+            wholeTree(event)
+          );
           return;
         }
-        const expand = closestAttribute(event.target, SIDEBAR_TREE_EXPAND_ATTRIBUTE);
+        const expand = closestAttribute(event.target, SIDEBAR_TREE_EXPAND_ATTRIBUTE) ?? summaryExpandOf(event.target);
         if (expand) {
           const threadId2 = expand.getAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE) ?? "";
           const focused = expand.ownerDocument.activeElement === expand;
           const scope = expand.closest('[role="listitem"]');
-          handlers.toggle(threadId2, expand);
+          handlers.toggle(threadId2, expand, wholeTree(event));
           if (focused) focusToggleOf(scope, threadId2);
           return;
         }
@@ -1137,6 +1414,17 @@
           currentHandlers.get(container)?.open(row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? "", row);
           return;
         }
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+          const step = arrowStep(row, event.key);
+          if (!step) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (step === "toggle")
+            currentHandlers.get(container)?.toggle(row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? "", row);
+          else step.focus();
+          return;
+        }
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
         const rows = [...container.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)];
         const next = rows[rows.indexOf(row) + (event.key === "ArrowDown" ? 1 : -1)];
@@ -1153,6 +1441,7 @@
     container.setAttribute(PRESENTATION_ATTRIBUTE, presentation);
     const ownerDocument = container.ownerDocument;
     const active = ownerDocument.activeElement;
+    const focusedJump = active && container.contains(active) ? focusedJumpOf(active) : null;
     const focusedRow = active && container.contains(active) ? closestAttribute(active, SIDEBAR_TREE_KEY_ATTRIBUTE) : null;
     const focusedKey = focusedRow?.getAttribute(SIDEBAR_TREE_KEY_ATTRIBUTE) ?? null;
     const toggleFocused = focusedKey !== null && closestAttribute(active, SIDEBAR_TREE_TOGGLE_ATTRIBUTE) !== null;
@@ -1160,6 +1449,10 @@
       SIDEBAR_TREE_EXPAND_ATTRIBUTE
     ) ?? null : null;
     container.replaceChildren(...build());
+    if (focusedJump) {
+      refocusJump(container, focusedJump);
+      return;
+    }
     if (focusedKey === null) {
       if (focusedExpand === null) return;
       for (const expand of container.querySelectorAll(
@@ -1200,7 +1493,7 @@
         event.stopPropagation();
         const control = event.currentTarget;
         const threadId = control.getAttribute(SIDEBAR_TREE_TOGGLE_ATTRIBUTE);
-        if (threadId) currentHandlers.get(control)?.toggle(threadId, control);
+        if (threadId) currentHandlers.get(control)?.toggle(threadId, control, wholeTree(event));
       },
       { signal }
     );
@@ -1243,6 +1536,7 @@
     clearVirtual(api, item);
     const metrics = metricsFor(api.id, row, item);
     let tree = null;
+    let focusedJump = null;
     if (view.descendants === 0) {
       clearNativeRoot(api, row, item);
     } else {
@@ -1250,10 +1544,13 @@
       setMark(api, item, "root-expanded", view.expanded);
       setMark(api, item, "root-collapsed", !view.expanded);
       const attribute = view.expanded ? SIDEBAR_TREE_CHILDREN_ATTRIBUTE : SIDEBAR_TREE_SUMMARY_ATTRIBUTE;
-      ownedChild(
+      const leaving = ownedChild(
         item,
         view.expanded ? SIDEBAR_TREE_SUMMARY_ATTRIBUTE : SIDEBAR_TREE_CHILDREN_ATTRIBUTE
-      )?.remove();
+      );
+      const active = ownerDocument.activeElement;
+      focusedJump = leaving && active && leaving.contains(active) ? focusedJumpOf(active) : null;
+      leaving?.remove();
       let container = ownedChild(item, attribute);
       if (!container) {
         container = ownerDocument.createElement("div");
@@ -1275,13 +1572,14 @@
       rebuild(container, presentationOf(view, false, locale), () => {
         if (!view.expanded) {
           return [
-            summaryButton(
+            summary(
               ownerDocument,
               {
                 threadId: view.threadId,
                 title: view.root.title,
                 descendants: view.descendants,
-                activity: view.activity
+                activity: view.activity,
+                opens: view.opens
               },
               labels
             )
@@ -1289,6 +1587,7 @@
         }
         const holder = ownerDocument.createElement("div");
         fillChildren(ownerDocument, holder, view.nodes, labels);
+        markTree(holder, container, view);
         return [...holder.childNodes];
       });
       tree = container;
@@ -1327,6 +1626,7 @@
     if (owned.some((element, index) => tail[index] !== element)) {
       for (const element of owned) api.dom.mount(element, item, "append");
     }
+    if (focusedJump) refocusJump(item, focusedJump);
     return true;
   }
   function renderSidebarThreadTreeVirtual(api, row, view, labels, handlers, locale) {
@@ -1399,10 +1699,32 @@
     if (!item) return;
     setMark(api, item, "hidden", hidden);
   }
+  var PATH_COLOR_MARKS = PATH_COLORS.filter(
+    (color) => color !== "neutral"
+  ).map((color) => `path-${color}`);
+  function mountSidebarThreadTreePathColors(api, ownerDocument) {
+    const style = ownerDocument.createElement("style");
+    style.setAttribute(SIDEBAR_TREE_COLORS_ATTRIBUTE, "");
+    style.textContent = pathColorStyle(
+      (color) => markAttribute(api.id, `path-${color}`),
+      "var(--color-accent, #0285ff)"
+    );
+    api.dom.mount(style, ownerDocument.head ?? ownerDocument.documentElement);
+  }
+  function setSidebarThreadTreePathColor(api, ownerDocument, color) {
+    for (const name of PATH_COLOR_MARKS)
+      setMark(api, ownerDocument.documentElement, name, name === `path-${color}`);
+  }
   function clearSidebarThreadTree(api, root) {
     cancelSidebarThreadTreeMotion();
     if (!api.signal.aborted) {
-      const marks = ["hidden", "root-collapsed", "root-expanded", "anchor"];
+      const marks = [
+        "hidden",
+        "root-collapsed",
+        "root-expanded",
+        "anchor",
+        ...PATH_COLOR_MARKS
+      ];
       for (const name of marks) {
         const attr = markAttribute(api.id, name);
         for (const item of root.querySelectorAll(`[${attr}]`)) {
@@ -1442,9 +1764,13 @@
       })[status],
       children: (count) => chinese ? `${count} \u4E2A\u5B50\u4F1A\u8BDD` : `${count} child sessions`,
       running: (count) => chinese ? `${count} \u8FD0\u884C\u4E2D` : `${count} running`,
-      pending: (count) => chinese ? `${count} \u5F85\u6279\u51C6` : `${count} needs approval`,
+      // The word of a waiting row's own state: it may wait for an approval or for an answer.
+      pending: (count) => chinese ? `${count} \u5F85\u5904\u7406` : `${count} waiting`,
       unread: (count) => chinese ? `${count} \u672A\u8BFB` : `${count} unread`,
-      expandSummary: (title, summary) => chinese ? `${title}\uFF0C${summary}\uFF0C\u5C55\u5F00` : `${title}, ${summary}, expand`,
+      total: (count) => chinese ? `\u5171 ${count} \u4E2A` : `${count} total`,
+      expandSummary: (title, summary2) => chinese ? `${title}\uFF0C${summary2}\uFF0C\u5C55\u5F00` : `${title}, ${summary2}, expand`,
+      // Starts with the segment as shown, so it can be named by what it says.
+      openFirst: (part, title, count) => chinese ? count === 1 ? `${part}\uFF0C\u6253\u5F00\u300C${title}\u300D` : `${part}\uFF0C\u6253\u5F00 ${count} \u4E2A\u4E2D\u7684\u7B2C\u4E00\u4E2A\u300C${title}\u300D` : count === 1 ? `${part}, open \u201C${title}\u201D` : `${part}, open the first of ${count}, \u201C${title}\u201D`,
       // Desktop's own name for the menu it opens.
       actions: chinese ? "\u804A\u5929\u64CD\u4F5C" : "Chat actions"
     };
@@ -1523,8 +1849,12 @@
     let observedRows = [];
     let snapshot;
     let handoffLinks = [];
-    const expanded = readExpanded(storage);
+    let delegationTimes = /* @__PURE__ */ new Map();
+    const remembered = readExpanded(storage);
+    const revealed = /* @__PURE__ */ new Set();
+    const isExpanded2 = (threadId) => remembered.has(threadId) || revealed.has(threadId);
     let expandedForThreadId = null;
+    let laidOut = /* @__PURE__ */ new Map();
     let applyScheduled = false;
     let rafId;
     const listIds = /* @__PURE__ */ new WeakMap();
@@ -1534,11 +1864,13 @@
     let unreadKey = "";
     let currentWatch = null;
     let reportingWatch = null;
+    let pathColor = "neutral";
+    let stopSettings = null;
     const saveExpanded = () => {
       try {
         storage?.setItem(
           SIDEBAR_THREAD_TREE_EXPANDED_KEY,
-          JSON.stringify([...expanded].slice(-MAX_REMEMBERED_EXPANDED))
+          JSON.stringify([...remembered].slice(-MAX_REMEMBERED_EXPANDED))
         );
       } catch {
       }
@@ -1609,12 +1941,24 @@
         rafId = void 0;
       }
     };
-    const toggle = (threadId, source) => {
+    const toggle = (threadId, source, wholeTree2 = false) => {
       if (disposed || api.signal.aborted) return;
+      const changed = [threadId];
+      if (wholeTree2 && snapshot) {
+        const shown = { parents: snapshot.parents, threads: laidOut };
+        changed.push(...sidebarThreadTreeBranchesBelow(shown, threadId));
+      }
       const item = source.closest('[role="listitem"]');
-      const motion = item ? captureSidebarThreadTreeMotion(item) : null;
-      if (expanded.has(threadId)) expanded.delete(threadId);
-      else expanded.add(threadId);
+      const motion = item ? captureSidebarThreadTreeMotion(item, new Map(changed.map((id) => [id, isExpanded2(id)]))) : null;
+      const expand = !isExpanded2(threadId);
+      for (const id of changed) {
+        if (expand) {
+          remembered.add(id);
+        } else {
+          remembered.delete(id);
+          revealed.delete(id);
+        }
+      }
       saveExpanded();
       apply();
       if (motion) {
@@ -1737,16 +2081,11 @@
       if (current === null || !Object.hasOwn(parents, current)) expandedForThreadId = null;
       else if (current !== expandedForThreadId) {
         expandedForThreadId = current;
-        let changed = false;
         const seen = /* @__PURE__ */ new Set([current]);
         for (let parentId = parents[current]; parentId !== void 0 && !seen.has(parentId); parentId = Object.hasOwn(parents, parentId) ? parents[parentId] : void 0) {
           seen.add(parentId);
-          if (!expanded.has(parentId)) {
-            expanded.add(parentId);
-            changed = true;
-          }
+          if (!isExpanded2(parentId)) revealed.add(parentId);
         }
-        if (changed) saveExpanded();
       }
       const planned = [];
       for (const row of mounted) {
@@ -1766,15 +2105,20 @@
           status: mapTreeStatus(node.status),
           archived: node.archived,
           deleted: isDeleted(threadId, node, rows),
-          order: 0,
+          // The newest delegation first; Threads without a delegation time keep their id order.
+          order: delegationOrder(delegationTimes, threadId),
           unread: unread.get(threadId) === true
         });
       }
+      laidOut = threads;
+      const way = new Set(
+        current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current)
+      );
       const plans = planSidebarThreadTree({
         parents,
         threads,
         rows: planned,
-        expanded: (threadId) => expanded.has(threadId),
+        expanded: isExpanded2,
         handoffs: handoffLinks
       });
       const broken = /* @__PURE__ */ new Set();
@@ -1805,13 +2149,26 @@
           title: nativeTitle(threadId) ?? (node?.title?.trim() || void 0) ?? harness.name,
           agent: harnessId,
           harness,
-          current: threadId === current
+          current: threadId === current,
+          way: way.has(threadId)
+        };
+      };
+      const opensOf = (activity) => {
+        const { firstPending, firstUnread } = activity;
+        return {
+          ...firstPending === void 0 ? {} : { pending: { threadId: firstPending, title: display(firstPending).title } },
+          ...firstUnread === void 0 ? {} : { unread: { threadId: firstUnread, title: display(firstUnread).title } }
         };
       };
       const viewOf = (tree, handoff = []) => ({
         ...tree,
-        nodes: tree.nodes.map((node) => ({ ...node, ...display(node.threadId) })),
+        nodes: tree.nodes.map((node) => ({
+          ...node,
+          ...display(node.threadId),
+          opens: opensOf(node.activity)
+        })),
         root: display(tree.threadId),
+        opens: opensOf(tree.activity),
         ...handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}
       });
       const locale = detectLocale(root);
@@ -1902,11 +2259,51 @@
       currentWatch = null;
       reportingWatch = null;
     };
+    const showPathColor = (color) => {
+      if (disposed || api.signal.aborted || color === pathColor) return;
+      pathColor = color;
+      setSidebarThreadTreePathColor(api, root, color);
+    };
+    const watchSettings = () => {
+      const storage2 = api.storage;
+      if (typeof storage2?.get !== "function" || typeof storage2.onChange !== "function") return;
+      let saved = false;
+      try {
+        stopSettings = storage2.onChange((values) => {
+          saved = true;
+          showPathColor(pathColorOf(values));
+        });
+      } catch (error) {
+        if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
+      }
+      let reading;
+      try {
+        reading = storage2.get();
+      } catch (error) {
+        reading = Promise.reject(error);
+      }
+      reading.then(
+        (values) => {
+          if (!saved) showPathColor(pathColorOf(values));
+        },
+        (error) => {
+          if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
+        }
+      );
+    };
+    const stopSettingsWatch = () => {
+      try {
+        stopSettings?.();
+      } catch {
+      }
+      stopSettings = null;
+    };
     const cleanup = () => {
       if (disposed) return;
       disposed = true;
       cancelScheduledApply();
       stopUnreadWatches();
+      stopSettingsWatch();
       observer?.disconnect();
       clearSidebarThreadTree(api, root);
       lastTouchedRows.clear();
@@ -1914,9 +2311,12 @@
     api.track(() => {
       cancelScheduledApply();
       stopUnreadWatches();
+      stopSettingsWatch();
       observer?.disconnect();
       cancelSidebarThreadTreeMotion();
     });
+    mountSidebarThreadTreePathColors(api, root);
+    watchSettings();
     api.sidebar.observeRows((current) => {
       observedRows = current;
       apply();
@@ -1924,6 +2324,7 @@
     api.threads.watchTree((current) => {
       snapshot = current;
       handoffLinks = handoffsOfTree(current).links;
+      delegationTimes = delegationTimesOfTree(current);
       watchUnread(Object.keys(current.nodes));
       apply();
     });

@@ -56,6 +56,19 @@ export interface SidebarThreadTreeActivity {
   pending: number;
   /** Unread Threads that are neither running nor waiting, which is when Desktop marks them. */
   unread: number;
+  /** The first Thread below that waits for the user, in display order. */
+  firstPending?: string;
+  /** The first of the unread Threads below, in display order. */
+  firstUnread?: string;
+}
+
+/** What a walk finds below a Thread. */
+interface Below {
+  count: number;
+  statuses: SidebarThreadTreeStatus[];
+  unread: number;
+  firstPending: string | undefined;
+  firstUnread: string | undefined;
 }
 
 export interface SidebarThreadTreeNode {
@@ -109,6 +122,114 @@ export type SidebarThreadTreeRowPlan =
   | { kind: "hidden"; rootId: string }
   | { kind: "plain" };
 
+/** What a tree can show of the Host's Threads. */
+interface SidebarThreadTreeIndex {
+  /** The Thread's parent, unless its ancestry loops or is too long to trust. */
+  parentOf(threadId: string): string | undefined;
+  /** The Host describes the Thread, and it is neither archived nor deleted. */
+  showable(threadId: string): boolean;
+  /** Each Thread's children that can be shown, in display order. */
+  childrenOf: ReadonlyMap<string, readonly string[]>;
+}
+
+function indexSidebarThreadTree(
+  parents: Readonly<Record<string, string>>,
+  threads: ReadonlyMap<string, SidebarThreadTreeThread>,
+): SidebarThreadTreeIndex {
+  /** Number of ancestors, or null when the chain loops or is too long to trust. */
+  const ancestry = (threadId: string): number | null => {
+    const seen = new Set([threadId]);
+    let depth = 0;
+    for (
+      let current = Object.hasOwn(parents, threadId) ? parents[threadId] : undefined;
+      current !== undefined;
+      current = Object.hasOwn(parents, current) ? parents[current] : undefined
+    ) {
+      if (seen.has(current) || depth >= MAX_ANCESTRY) return null;
+      seen.add(current);
+      depth += 1;
+    }
+    return depth;
+  };
+  const depths = new Map<string, number>();
+  const parentOf = (threadId: string): string | undefined => {
+    if (!Object.hasOwn(parents, threadId) || parents[threadId] === undefined) return undefined;
+    let depth = depths.get(threadId);
+    if (depth === undefined) depths.set(threadId, (depth = ancestry(threadId) ?? -1));
+    return depth < 0 ? undefined : parents[threadId];
+  };
+  const showable = (threadId: string): boolean => {
+    const thread = threads.get(threadId);
+    return thread !== undefined && !thread.archived && thread.deleted !== true;
+  };
+
+  const childrenOf = new Map<string, string[]>();
+  for (const childId of Object.keys(parents)) {
+    const parentId = parentOf(childId);
+    if (parentId === undefined || !showable(childId)) continue;
+    let siblings = childrenOf.get(parentId);
+    if (!siblings) childrenOf.set(parentId, (siblings = []));
+    siblings.push(childId);
+  }
+  for (const siblings of childrenOf.values()) {
+    siblings.sort(
+      (left, right) =>
+        (threads.get(right)?.order ?? 0) - (threads.get(left)?.order ?? 0) ||
+        (left < right ? -1 : left > right ? 1 : 0),
+    );
+  }
+  return { parentOf, showable, childrenOf };
+}
+
+/**
+ * The Threads below `threadId` that have Threads of their own to show, in display order: what
+ * expanding or collapsing the whole tree below `threadId` changes besides `threadId` itself.
+ */
+export function sidebarThreadTreeBranchesBelow(
+  input: {
+    parents: Readonly<Record<string, string>>;
+    threads: ReadonlyMap<string, SidebarThreadTreeThread>;
+  },
+  threadId: string,
+): string[] {
+  const { childrenOf } = indexSidebarThreadTree(input.parents, input.threads);
+  const branches: string[] = [];
+  // Ancestry that loops is cut by the index, so the walk ends.
+  const visit = (parentId: string): void => {
+    for (const childId of childrenOf.get(parentId) ?? []) {
+      if (!childrenOf.get(childId)?.length) continue;
+      branches.push(childId);
+      visit(childId);
+    }
+  };
+  visit(threadId);
+  return branches;
+}
+
+/**
+ * The way from `threadId` up to the root of the tree that shows it: the Thread itself, then every
+ * Thread it is shown under, the root last. A Thread no tree shows, archived or not described by
+ * the Host, has none; a root's way is the root alone.
+ */
+export function sidebarThreadTreeWay(
+  input: {
+    parents: Readonly<Record<string, string>>;
+    threads: ReadonlyMap<string, SidebarThreadTreeThread>;
+  },
+  threadId: string,
+): string[] {
+  const { parentOf, showable } = indexSidebarThreadTree(input.parents, input.threads);
+  if (!showable(threadId)) return [];
+  const way = [threadId];
+  // As planSidebarThreadTree places trees: a Thread is shown under every showable ancestor up to
+  // the first one that is not. Ancestry that loops has no parent in the index, so the walk ends.
+  for (let parentId = parentOf(threadId); parentId !== undefined && showable(parentId); ) {
+    way.push(parentId);
+    parentId = parentOf(parentId);
+  }
+  return way;
+}
+
 /**
  * Plans every mounted row. Threads the Host has not described and archived Threads are left out
  * of trees, with everything below them; such a Thread's descendants form their own trees. A
@@ -123,55 +244,12 @@ export function planSidebarThreadTree(input: {
   handoffs?: readonly HandoffLink[];
 }): Map<string, SidebarThreadTreeRowPlan> {
   const { threads } = input;
-
-  /** Number of ancestors, or null when the chain loops or is too long to trust. */
-  const ancestry = (threadId: string): number | null => {
-    const seen = new Set([threadId]);
-    let depth = 0;
-    for (
-      let current = Object.hasOwn(input.parents, threadId) ? input.parents[threadId] : undefined;
-      current !== undefined;
-      current = Object.hasOwn(input.parents, current) ? input.parents[current] : undefined
-    ) {
-      if (seen.has(current) || depth >= MAX_ANCESTRY) return null;
-      seen.add(current);
-      depth += 1;
-    }
-    return depth;
-  };
-  const depths = new Map<string, number>();
-  const parentOf = (threadId: string): string | undefined => {
-    if (!Object.hasOwn(input.parents, threadId) || input.parents[threadId] === undefined)
-      return undefined;
-    let depth = depths.get(threadId);
-    if (depth === undefined) depths.set(threadId, (depth = ancestry(threadId) ?? -1));
-    return depth < 0 ? undefined : input.parents[threadId];
-  };
-  const showable = (threadId: string): boolean => {
-    const thread = threads.get(threadId);
-    return thread !== undefined && !thread.archived && thread.deleted !== true;
-  };
+  const { parentOf, showable, childrenOf } = indexSidebarThreadTree(input.parents, threads);
   /** Desktop's rows show a running or waiting Thread's state instead of its unread mark. */
   const unreadOf = (threadId: string): boolean => {
     const thread = threads.get(threadId);
     return thread?.unread === true && thread.status !== "running" && thread.status !== "pending";
   };
-
-  const childrenOf = new Map<string, string[]>();
-  for (const childId of Object.keys(input.parents)) {
-    const parentId = parentOf(childId);
-    if (parentId === undefined || !showable(childId)) continue;
-    let siblings = childrenOf.get(parentId);
-    if (!siblings) childrenOf.set(parentId, (siblings = []));
-    siblings.push(childId);
-  }
-  for (const siblings of childrenOf.values()) {
-    siblings.sort(
-      (left, right) =>
-        (threads.get(right)?.order ?? 0) - (threads.get(left)?.order ?? 0) ||
-        (left < right ? -1 : left > right ? 1 : 0),
-    );
-  }
 
   /** The highest Thread this one is shown under, or itself. */
   const topOf = (threadId: string): string => {
@@ -188,10 +266,12 @@ export function planSidebarThreadTree(input: {
     depth: number,
     emit: boolean,
     out: SidebarThreadTreeNode[],
-  ): { count: number; statuses: SidebarThreadTreeStatus[]; unread: number } => {
+  ): Below => {
     let count = 0;
     let unread = 0;
     const statuses: SidebarThreadTreeStatus[] = [];
+    let firstPending: string | undefined;
+    let firstUnread: string | undefined;
     for (const childId of childrenOf.get(parentId) ?? []) {
       const status = threads.get(childId)?.status ?? "idle";
       const childUnread = unreadOf(childId);
@@ -210,12 +290,15 @@ export function planSidebarThreadTree(input: {
       const below = walk(childId, depth + 1, emit && expanded, out);
       node.descendants = below.count;
       node.rollup = mostUrgentSidebarThreadStatus(below.statuses);
-      node.activity = activityOf(below.statuses, below.unread);
+      node.activity = activityOf(below);
       count += 1 + below.count;
       unread += Number(childUnread) + below.unread;
       statuses.push(status, ...below.statuses);
+      // In display order a Thread comes before the Threads below it.
+      firstPending ??= status === "pending" ? childId : below.firstPending;
+      firstUnread ??= childUnread ? childId : below.firstUnread;
     }
-    return { count, statuses, unread };
+    return { count, statuses, unread, firstPending, firstUnread };
   };
 
   const trees = new Map<string, SidebarThreadTreeRoot>();
@@ -224,15 +307,15 @@ export function planSidebarThreadTree(input: {
     if (!tree) {
       const nodes: SidebarThreadTreeNode[] = [];
       const expanded = input.expanded(rootId);
-      const { count, statuses, unread } = walk(rootId, 1, expanded, nodes);
+      const below = walk(rootId, 1, expanded, nodes);
       tree = {
         threadId: rootId,
         status: threads.get(rootId)?.status ?? "idle",
         unread: unreadOf(rootId),
-        descendants: count,
+        descendants: below.count,
         expanded,
-        rollup: mostUrgentSidebarThreadStatus(statuses),
-        activity: activityOf(statuses, unread),
+        rollup: mostUrgentSidebarThreadStatus(below.statuses),
+        activity: activityOf(below),
         nodes,
       };
       trees.set(rootId, tree);
@@ -289,15 +372,18 @@ export function planSidebarThreadTree(input: {
   return plans;
 }
 
-function activityOf(
-  statuses: readonly SidebarThreadTreeStatus[],
-  unread: number,
-): SidebarThreadTreeActivity {
+function activityOf(below: Below): SidebarThreadTreeActivity {
   let running = 0;
   let pending = 0;
-  for (const status of statuses) {
+  for (const status of below.statuses) {
     if (status === "running") running += 1;
     else if (status === "pending") pending += 1;
   }
-  return { running, pending, unread };
+  return {
+    running,
+    pending,
+    unread: below.unread,
+    ...(below.firstPending === undefined ? {} : { firstPending: below.firstPending }),
+    ...(below.firstUnread === undefined ? {} : { firstUnread: below.firstUnread }),
+  };
 }
