@@ -440,6 +440,271 @@
   }
 }
 
+/*
+ * codexhost 0.33.0 lays out a collapsed phone drawer Thread row as a 3-column CSS Grid with
+ * `.sessionMain { display: contents }`, placing only the icon slot, title and trailing actions;
+ * when a Role badge (`[data-role-badge]`) or group prefix (`[data-group-prefix]`) sits directly
+ * inside `.sessionMain`'s `titlePrefix` slot, CSS Grid auto-places it into row 2 column 1 (14px
+ * wide), clipping it into a dark pill over the summary line. Give direct-child prefixes their own
+ * track on row 1 and span the summary across the prefix and title columns. Once codexhost wraps
+ * `titlePrefix` and `[data-session-title]` together (no longer a direct child of `> div:first-child`),
+ * these rules step aside automatically.
+ */
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+    > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+  ) {
+  grid-template-columns: var(--dsh-thread-icon-size, 16px) auto minmax(0, 1fr) auto;
+  column-gap: 0;
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(> div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge]
+  ) {
+  grid-template-columns: var(--dsh-thread-icon-size, 16px) auto auto minmax(0, 1fr) auto;
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+    > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+  )
+  :is([data-group-prefix], [data-role-badge]) {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: center;
+  margin-inline-start: 8px;
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(> div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge]
+  )
+  [data-group-prefix]
+  + [data-role-badge] {
+  grid-column: 3;
+  grid-row: 1;
+  align-self: center;
+  margin-inline-start: 4px;
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+    > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+  )
+  [data-session-title] {
+  grid-column: -3 / -2;
+  grid-row: 1;
+  align-self: center;
+  margin-inline-start: 5px;
+  margin-inline-end: calc(8px - var(--dsh-title-ink-bleed, 4px));
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(> div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]):not(
+    :has(> div:first-child > [data-slot$="titlePrefix"] > [data-role-badge])
+  )
+  [data-session-title] {
+  margin-inline-start: 4px;
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+    > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+  )
+  > div:first-child
+  > :last-child:not([data-session-title]) {
+  grid-column: -2 / -1;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+
+[data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has(
+    > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+    > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+  )
+  > [data-thread-summary] {
+  grid-column: 2 / -2;
+  grid-row: 2;
+  box-sizing: border-box;
+  padding-inline: 8px;
+}
+
+/*
+ * Hide Role avatars in Web's sidebar when `hideRoleAvatars` is on (role-web.ts marks the document).
+ * Expandable Role parents receive a mounted 14px icon for their underlying agent
+ * (`[data-cxh-role-agent]`), so at rest they show the agent icon beside the Role label and turn
+ * into Web's fold arrow on hover or touch expansion just like ordinary parents; when no agent icon
+ * can be mounted, the fold arrow stays visible as a fallback. Standalone and child Role rows
+ * collapse the empty avatar slot so they lead directly with the Role label (unless a remote globe
+ * or ambient leading icon occupies the slot). Group chat rows (`[data-group-room-id]`) keep their
+ * avatars.
+ */
+[data-cxh-role-agent] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: inherit;
+  pointer-events: none;
+}
+
+[data-cxh-role-agent] > * {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  )
+  [data-role-avatar] {
+  display: none;
+}
+
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  )
+  [data-thread-icon-toggle]:has([data-role-avatar]):has(> [aria-hidden="true"]:empty):not(
+    :has(> [data-cxh-role-agent])
+  )
+  > [aria-hidden="true"]:empty {
+  display: flex;
+  color: var(--dsw-alias-label-tertiary, currentColor);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+    [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+      [data-role-badge]
+    ):hover
+    [data-thread-icon-toggle]:has([data-role-avatar]):has(> [aria-hidden="true"]:empty):not(
+      :has(> [data-cxh-role-agent])
+    )
+    > [aria-hidden="true"]:empty,
+  :root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+    [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+      [data-role-badge]
+    )
+    [data-thread-icon-toggle]:has([data-role-avatar]):focus-visible:has(
+      > [aria-hidden="true"]:empty
+    ):not(:has(> [data-cxh-role-agent]))
+    > [aria-hidden="true"]:empty {
+    color: var(--dsw-alias-text-secondary, currentColor);
+  }
+}
+
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [data-thread-branch]:has(
+    > [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id])
+      [data-role-badge]
+  ):has(
+    > [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id])
+      [data-role-avatar]
+  )
+  > [role="group"][data-thread-guide] {
+  --dsh-thread-guide-parent-gap: 12px;
+}
+
+/* Without the 22px avatar's 4px overhang, an 8px gap aligns the Role label with Harness rows. */
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  ):has([data-role-avatar])
+  [data-group-prefix],
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  ):has([data-role-avatar]):not(:has([data-group-prefix]))
+  [data-role-badge] {
+  margin-inline-start: 8px;
+}
+
+/* When Web itself wraps `titlePrefix` in a collapsed phone grid, column-gap supplies the 8px gap. */
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has([data-role-badge]):has([data-role-avatar]):not(
+    :has(
+      > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+      > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+    )
+  )
+  [data-group-prefix],
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [data-phone-drawer]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    > [data-thread-summary]
+  ):has([data-role-badge]):has([data-role-avatar]):not(:has([data-group-prefix])):not(
+    :has(
+      > div:first-child > [data-slot$="titlePrefix"] > [data-role-badge],
+      > div:first-child > [data-slot$="titlePrefix"] > [data-group-prefix]
+    )
+  )
+  [data-role-badge] {
+  margin-inline-start: 0;
+}
+
+/* Non-parent Role rows collapse the empty avatar slot and start directly with the Role label. */
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  ):not(:has([data-thread-icon-toggle]))
+  > div:first-child
+  > span:has([data-role-avatar]):not(
+    :has([data-slot$="leading"] > *, [data-color][data-state])
+  ) {
+  display: none;
+}
+
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  ):not(:has([data-thread-icon-toggle])):has(> div:first-child > span [data-role-avatar]):not(
+    :has(> div:first-child > span [data-slot$="leading"] > *)
+  ):not(:has(> div:first-child > span [data-color][data-state]))
+  [data-group-prefix],
+:root[data-cx-ext-sidebar-thread-tree-hide-role-avatars]
+  [role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id]):has(
+    [data-role-badge]
+  ):not(:has([data-group-prefix])):not(:has([data-thread-icon-toggle])):has(
+    > div:first-child > span [data-role-avatar]
+  ):not(:has(> div:first-child > span [data-slot$="leading"] > *)):not(
+    :has(> div:first-child > span [data-color][data-state])
+  )
+  [data-role-badge] {
+  margin-inline-start: 0;
+}
+
 @keyframes cxh-handoff-dot-breathe {
   0%,
   100% {

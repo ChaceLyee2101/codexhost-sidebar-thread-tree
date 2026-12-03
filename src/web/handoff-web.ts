@@ -612,7 +612,19 @@ export function activateWebHandoffs(
       group.mode === "root"
         ? group.host.querySelector<HTMLElement>(ROW_SELECTOR)
         : firstWrapper?.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`);
-    const icon = sampleRow?.querySelector<HTMLElement>(ICON_SELECTOR) ?? sampleRow;
+    const icon =
+      sampleRow?.querySelector<HTMLElement>(ICON_SELECTOR) ??
+      [
+        ...(sampleRow?.querySelectorAll<HTMLElement>(
+          "[data-thread-icon-toggle], [data-role-avatar], [data-group-prefix], [data-role-badge]",
+        ) ?? []),
+      ].find(
+        (candidate) =>
+          candidate.offsetWidth > 0 &&
+          candidate.offsetHeight > 0 &&
+          view.getComputedStyle(candidate).visibility !== "hidden",
+      ) ??
+      sampleRow;
     if (!sampleRow || !icon) return;
     const box = layoutOffset(container);
     const rowTop = layoutOffset(sampleRow).y;

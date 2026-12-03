@@ -823,7 +823,13 @@ function activateWebHandoffs(api, options = {}) {
     if (container.offsetHeight === 0) return;
     const firstWrapper = container.querySelector(`.${UNIT_CLASS}`);
     const sampleRow = group.mode === "root" ? group.host.querySelector(ROW_SELECTOR) : firstWrapper?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
-    const icon = sampleRow?.querySelector(ICON_SELECTOR) ?? sampleRow;
+    const icon = sampleRow?.querySelector(ICON_SELECTOR) ?? [
+      ...sampleRow?.querySelectorAll(
+        "[data-thread-icon-toggle], [data-role-avatar], [data-group-prefix], [data-role-badge]"
+      ) ?? []
+    ].find(
+      (candidate) => candidate.offsetWidth > 0 && candidate.offsetHeight > 0 && view.getComputedStyle(candidate).visibility !== "hidden"
+    ) ?? sampleRow;
     if (!sampleRow || !icon) return;
     const box = layoutOffset(container);
     const rowTop = layoutOffset(sampleRow).y;
@@ -1565,9 +1571,268 @@ function activateWebPath(api, options = {}) {
   return dispose;
 }
 
+// src/web/role-web.ts
+var HIDE_ROLE_AVATARS_SETTING = "hideRoleAvatars";
+var HIDE_ROLE_AVATARS_MARK = "hide-role-avatars";
+var SIDEBAR_REGION_SELECTOR3 = '[data-cx-region="sidebar"]';
+var MOUNT_ATTRIBUTE3 = "data-cx-web-ext-mount";
+var MOUNT_SELECTOR3 = `[${MOUNT_ATTRIBUTE3}]`;
+var ROLE_AGENT_ATTRIBUTE = "data-cxh-role-agent";
+var ICON_PX2 = 14;
+function hideRoleAvatarsOf(values) {
+  return !(typeof values === "object" && values !== null && values[HIDE_ROLE_AVATARS_SETTING] === false);
+}
+function tooltipHarnessName(avatar) {
+  const raw = avatar.getAttribute("title") ?? avatar.getAttribute("aria-label") ?? "";
+  const sep = raw.lastIndexOf(" \xB7 ");
+  if (sep < 0) return null;
+  const suffix = raw.slice(sep + 3).trim();
+  return suffix ? suffix.toLowerCase() : null;
+}
+function activateWebRoleRows(api, options = {}) {
+  const root = options.root ?? document;
+  const view = root.defaultView ?? window;
+  const { storage } = api;
+  let disposed = false;
+  let marked = false;
+  let scheduled = false;
+  let rafId;
+  const harnessByThread = /* @__PURE__ */ new Map();
+  const mounted = /* @__PURE__ */ new Map();
+  const stops = [];
+  const warn = (message, error) => {
+    if (!disposed && !api.signal.aborted) console.warn(message, error);
+  };
+  const disposeEntry = (toggle, entry) => {
+    mounted.delete(toggle);
+    if (entry.mount) {
+      try {
+        entry.mount.dispose();
+      } catch {
+      }
+    } else {
+      entry.container.remove();
+    }
+  };
+  const clearMounts = () => {
+    for (const [toggle, entry] of [...mounted]) disposeEntry(toggle, entry);
+  };
+  const collectSamples = (scope) => {
+    const byId = /* @__PURE__ */ new Map();
+    const byName = /* @__PURE__ */ new Map();
+    for (const icon of scope.querySelectorAll("[data-harness-id]")) {
+      if (icon.closest(MOUNT_SELECTOR3)) continue;
+      const id = icon.getAttribute("data-harness-id")?.trim();
+      if (!id) continue;
+      if (!byId.has(id)) byId.set(id, icon);
+      const label = (icon.getAttribute("title") ?? icon.getAttribute("aria-label") ?? "").trim().toLowerCase();
+      if (label && !byName.has(label)) byName.set(label, { id, element: icon });
+    }
+    return { byId, byName };
+  };
+  const threadIdOfRow = (row) => {
+    const branchId = row.closest("[data-thread-branch]")?.getAttribute("data-thread-branch")?.trim();
+    if (branchId) return branchId;
+    return threadIdOfRowKey(
+      row.getAttribute("data-row-key") ?? row.getAttribute("data-cxh-row-key")
+    );
+  };
+  const fillIcon = (container, harnessId, sample) => {
+    container.setAttribute(ROLE_AGENT_ATTRIBUTE, harnessId);
+    if (sample) {
+      const clone = sample.cloneNode(true);
+      clone.removeAttribute("data-harness-id");
+      clone.removeAttribute("role");
+      clone.removeAttribute("aria-label");
+      clone.removeAttribute("title");
+      clone.setAttribute("aria-hidden", "true");
+      container.replaceChildren(clone);
+      return;
+    }
+    const described = api.harnesses?.describe(harnessId);
+    const span = root.createElement("span");
+    span.setAttribute("aria-hidden", "true");
+    span.style.display = "inline-flex";
+    span.style.width = `${String(ICON_PX2)}px`;
+    span.style.height = `${String(ICON_PX2)}px`;
+    span.style.flexShrink = "0";
+    span.style.color = "inherit";
+    const image = root.createElement("img");
+    image.src = described?.icon ?? new URL(`harness-icons/${encodeURIComponent(harnessId)}`, root.baseURI).href;
+    image.width = ICON_PX2;
+    image.height = ICON_PX2;
+    image.alt = "";
+    image.draggable = false;
+    span.append(image);
+    container.replaceChildren(span);
+  };
+  const syncIcons = () => {
+    scheduled = false;
+    rafId = void 0;
+    if (disposed || api.signal.aborted) return;
+    if (!marked) {
+      clearMounts();
+      return;
+    }
+    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root;
+    const { byId, byName } = collectSamples(scope);
+    const active = /* @__PURE__ */ new Set();
+    for (const toggle of scope.querySelectorAll("[data-thread-icon-toggle]")) {
+      const outerMount = toggle.closest(MOUNT_SELECTOR3);
+      if (outerMount && outerMount.getAttribute(MOUNT_ATTRIBUTE3) !== api.id) continue;
+      const row = toggle.closest(
+        '[role="treeitem"]:is([data-row-key], [data-cxh-row-key]):not([data-group-room-id])'
+      );
+      if (!row || !row.querySelector("[data-role-badge]")) continue;
+      const avatar = toggle.querySelector("[data-role-avatar]");
+      if (!avatar) continue;
+      const threadId = threadIdOfRow(row);
+      let harnessId = threadId ? harnessByThread.get(threadId) : void 0;
+      if (!harnessId) {
+        const name = tooltipHarnessName(avatar);
+        if (name) harnessId = byName.get(name)?.id;
+      }
+      if (!harnessId) continue;
+      const sample = byId.get(harnessId);
+      const isSampled = sample !== void 0;
+      const existing = mounted.get(toggle);
+      if (existing && existing.container.parentElement === toggle) {
+        active.add(toggle);
+        if (existing.harnessId !== harnessId || !existing.sampled && isSampled) {
+          fillIcon(existing.container, harnessId, sample);
+          existing.harnessId = harnessId;
+          existing.sampled = isSampled;
+        }
+        continue;
+      }
+      if (existing) disposeEntry(toggle, existing);
+      let mount = null;
+      let container;
+      if (outerMount) {
+        container = root.createElement("span");
+        toggle.append(container);
+      } else {
+        try {
+          mount = api.dom.mount(toggle, "append") ?? null;
+        } catch (error) {
+          warn("codexhost could not mount the Role parent agent icon", error);
+        }
+        container = mount?.container;
+      }
+      if (!container) continue;
+      fillIcon(container, harnessId, sample);
+      mounted.set(toggle, { mount, container, harnessId, sampled: isSampled });
+      active.add(toggle);
+    }
+    for (const [toggle, entry] of [...mounted]) {
+      if (!active.has(toggle) || !toggle.isConnected) disposeEntry(toggle, entry);
+    }
+  };
+  const schedule = () => {
+    if (disposed || scheduled) return;
+    scheduled = true;
+    if (typeof view.requestAnimationFrame === "function")
+      rafId = view.requestAnimationFrame(syncIcons);
+    else queueMicrotask(syncIcons);
+  };
+  const apply = (hide) => {
+    if (disposed || api.signal.aborted) return;
+    if (hide !== marked) {
+      marked = hide;
+      if (hide) api.dom.mark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
+      else api.dom.unmark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
+    }
+    if (!hide) clearMounts();
+    else schedule();
+  };
+  const isOwnMutation = (mutation) => {
+    if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
+      return true;
+    const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+    if (target?.closest(`[${ROLE_AGENT_ATTRIBUTE}]`)) return true;
+    if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
+      (node) => node.nodeType === 1 && (node.matches(MOUNT_SELECTOR3) || node.hasAttribute(ROLE_AGENT_ATTRIBUTE))
+    )) {
+      return true;
+    }
+    return false;
+  };
+  const observer = new view.MutationObserver((mutations) => {
+    if (disposed || !marked) return;
+    if (mutations.some((m) => !isOwnMutation(m))) schedule();
+  });
+  observer.observe(root.documentElement, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["data-role-avatar", "data-role-badge", "data-harness-id", "title"]
+  });
+  if (typeof api.threads?.watchTree === "function") {
+    try {
+      stops.push(
+        api.threads.watchTree((tree) => {
+          harnessByThread.clear();
+          const nodes = tree?.nodes;
+          if (nodes && typeof nodes === "object") {
+            for (const [id, info] of Object.entries(nodes)) {
+              if (typeof info?.harnessId === "string" && info.harnessId.trim())
+                harnessByThread.set(id, info.harnessId.trim());
+            }
+          }
+          if (marked) schedule();
+        })
+      );
+    } catch (error) {
+      warn("codexhost could not report the Thread tree for Role icons", error);
+    }
+  }
+  if (typeof storage?.get === "function" && typeof storage.onChange === "function") {
+    let saved = false;
+    try {
+      stops.push(
+        storage.onChange((values) => {
+          saved = true;
+          apply(hideRoleAvatarsOf(values));
+        })
+      );
+    } catch (error) {
+      warn("codexhost could not watch the extension's settings", error);
+    }
+    const read = storage.get;
+    new Promise((resolve) => resolve(read.call(storage))).then(
+      (values) => {
+        if (!saved) apply(hideRoleAvatarsOf(values));
+      },
+      (error) => {
+        warn("codexhost could not read the extension's settings", error);
+        if (!saved) apply(true);
+      }
+    );
+  } else {
+    apply(true);
+  }
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    observer.disconnect();
+    if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
+    for (const stop of stops.splice(0)) {
+      try {
+        stop();
+      } catch {
+      }
+    }
+    clearMounts();
+    if (!api.signal.aborted && marked) api.dom.unmark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
+    marked = false;
+  };
+  api.track(dispose);
+  return dispose;
+}
+
 // src/web/index.ts
 function activate(api) {
-  const stops = [activateWebHandoffs(api), activateWebPath(api)];
+  const stops = [activateWebHandoffs(api), activateWebPath(api), activateWebRoleRows(api)];
   return () => {
     for (const stop of stops) stop();
   };
