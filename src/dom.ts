@@ -233,6 +233,7 @@ export interface SidebarThreadTreeHandlers {
    * hand Desktop's row actions (pin, rename, archive) to it, so they act as Desktop's own do.
    */
   native(threadId: string): HTMLElement | null;
+  canOpenHeaderMenu?(threadId: string): boolean;
   /**
    * Opens Desktop's own menu of a Thread that has no Desktop row, such as a delegated Thread
    * started in a folder that is not a project: the menu Desktop shows for the open Thread.
@@ -372,11 +373,11 @@ function menuButton(ownerDocument: Document, label: string): HTMLButtonElement {
  * Thread's native row, with its label and icon, so the row offers what a native row offers. A
  * Thread Desktop has no row for gets one button instead, which opens Desktop's own menu of it.
  */
-function syncActions(row: HTMLElement, native: HTMLElement | null, menuLabel: string): void {
+function syncActions(row: HTMLElement, native: HTMLElement | null, menuLabel: string, allowHeaderMenu = true): void {
   const actions = native ? nativeActions(native) : [];
   let box = row.querySelector<HTMLElement>(`:scope > .${SIDEBAR_TREE_ACTIONS_CLASS}`);
   // A Desktop row without actions, such as one whose actions Desktop disabled, offers none.
-  if (native && actions.length === 0) {
+  if ((native || !allowHeaderMenu) && actions.length === 0) {
     box?.remove();
     return;
   }
@@ -1253,6 +1254,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
       found.row,
       currentHandlers.get(container)?.native(found.threadId) ?? null,
       labels.actions,
+      currentHandlers.get(container)?.canOpenHeaderMenu?.(found.threadId),
     );
   };
   container.addEventListener("mouseover", offerActions, { signal });

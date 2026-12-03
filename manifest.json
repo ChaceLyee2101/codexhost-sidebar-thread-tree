@@ -33,13 +33,6 @@
   ],
   "settingsSchema": [
     {
-      "key": "sshHistory",
-      "type": "string",
-      "label": { "en": "Historical SSH delegations (JSON)", "zh-CN": "历史 SSH 委派关系（JSON）" },
-      "description": { "en": "Optional Desktop-only snapshot with a hostId and a parents map from child UUID to parent UUID.", "zh-CN": "可选，仅用于 Desktop。填写含 hostId 与 parents 的快照，parents 将子会话 UUID 映射到父会话 UUID。" },
-      "default": ""
-    },
-    {
       "key": "pathColor",
       "type": "select",
       "label": {

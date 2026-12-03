@@ -4,7 +4,7 @@ export interface History {
   hostId: string;
   parents: Map<string, string>;
   titles: Map<string, string>;
-  nodes?: Readonly<Record<string,ThreadTreeNode>>;
+  nodes: Readonly<Record<string,ThreadTreeNode>>;
 }
 
 /** The remote owner is authoritative. Rebuild on each snapshot, including removed edges. */
@@ -22,60 +22,10 @@ export function liveHistory(hostId: string, tree: ThreadTreeSnapshot): History {
   return { hostId, parents, titles, nodes };
 }
 const rawId = (id: string | null) => id?.replace(/^local:/u, "") ?? "";
-const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 const prefix = "sidebar-ssh-history:";
 export const historyKey = (host: string, id: string) =>
   prefix + JSON.stringify([host, id]);
 export const isHistoryKey = (id: string) => id.startsWith(prefix);
-
-export function parseHistory(value: unknown): History | null {
-  if (typeof value !== "string" || value.length > 64000) return null;
-  try {
-    const input = JSON.parse(value);
-    if (
-      !input ||
-      typeof input.hostId !== "string" ||
-      !/^remote-ssh(?:-[a-z0-9-]+)?:[^\s]{1,256}$/u.test(input.hostId) ||
-      !input.parents ||
-      typeof input.parents !== "object" ||
-      Array.isArray(input.parents)
-    )
-      return null;
-    const parents = new Map<string, string>();
-    for (const [child, parent] of Object.entries(input.parents)) {
-      if (
-        !uuid.test(child) ||
-        typeof parent !== "string" ||
-        !uuid.test(parent) ||
-        child === parent
-      )
-        return null;
-      parents.set(child, parent);
-    }
-    const titles = new Map<string, string>();
-    if (input.titles !== undefined) {
-      if (
-        !input.titles ||
-        typeof input.titles !== "object" ||
-        Array.isArray(input.titles)
-      )
-        return null;
-      for (const [id, title] of Object.entries(input.titles)) {
-        if (
-          !parents.has(id) ||
-          typeof title !== "string" ||
-          !title.trim() ||
-          title.length > 256
-        )
-          return null;
-        titles.set(id, title);
-      }
-    }
-    return { hostId: input.hostId, parents, titles };
-  } catch {
-    return null;
-  }
-}
 
 /** Require both the observed identity and the current native DOM identity after row recycling. */
 export function matchesHistoryRow(
@@ -111,8 +61,8 @@ export function projectHistory(
   const parents: Record<string, string> = {};
   const rawIds = new Map<string, string>();
   for (const [child, parent] of history.parents) {
-    const c = candidates.get(child),
-      p = candidates.get(parent);
+    const c = candidates.get(child);
+    const p = candidates.get(parent);
     if (
       !p ||
       !usable(p) ||

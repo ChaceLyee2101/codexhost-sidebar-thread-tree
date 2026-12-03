@@ -1,5 +1,5 @@
 (() => {
-  // src/ssh-history.ts
+  // src/ssh-tree.ts
   function liveHistory(hostId, tree) {
     const nodes = tree.nodes;
     const parents = /* @__PURE__ */ new Map(), titles = /* @__PURE__ */ new Map();
@@ -12,37 +12,9 @@
     return { hostId, parents, titles, nodes };
   }
   var rawId = (id) => id?.replace(/^local:/u, "") ?? "";
-  var uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
   var prefix = "sidebar-ssh-history:";
   var historyKey = (host, id) => prefix + JSON.stringify([host, id]);
   var isHistoryKey = (id) => id.startsWith(prefix);
-  function parseHistory(value) {
-    if (typeof value !== "string" || value.length > 64e3) return null;
-    try {
-      const input = JSON.parse(value);
-      if (!input || typeof input.hostId !== "string" || !/^remote-ssh(?:-[a-z0-9-]+)?:[^\s]{1,256}$/u.test(input.hostId) || !input.parents || typeof input.parents !== "object" || Array.isArray(input.parents))
-        return null;
-      const parents = /* @__PURE__ */ new Map();
-      for (const [child, parent] of Object.entries(input.parents)) {
-        if (!uuid.test(child) || typeof parent !== "string" || !uuid.test(parent) || child === parent)
-          return null;
-        parents.set(child, parent);
-      }
-      const titles = /* @__PURE__ */ new Map();
-      if (input.titles !== void 0) {
-        if (!input.titles || typeof input.titles !== "object" || Array.isArray(input.titles))
-          return null;
-        for (const [id, title] of Object.entries(input.titles)) {
-          if (!parents.has(id) || typeof title !== "string" || !title.trim() || title.length > 256)
-            return null;
-          titles.set(id, title);
-        }
-      }
-      return { hostId: input.hostId, parents, titles };
-    } catch {
-      return null;
-    }
-  }
   function matchesHistoryRow(row, host, id) {
     const el = row.element;
     return row.isConnected() && !row.isLocal && row.hostId === host && rawId(row.threadId) === id && el.getAttribute("data-app-action-sidebar-thread-host-id") === host && rawId(el.getAttribute("data-app-action-sidebar-thread-id")) === id;
@@ -59,7 +31,8 @@
     const parents = {};
     const rawIds = /* @__PURE__ */ new Map();
     for (const [child, parent] of history.parents) {
-      const c = candidates.get(child), p = candidates.get(parent);
+      const c = candidates.get(child);
+      const p = candidates.get(parent);
       if (!p || !usable(p) || c === null || open.has(child) || open.has("local:" + child))
         continue;
       if (!c) {
@@ -1148,10 +1121,10 @@
     button.append(icon);
     return button;
   }
-  function syncActions(row, native, menuLabel) {
+  function syncActions(row, native, menuLabel, allowHeaderMenu = true) {
     const actions = native ? nativeActions(native) : [];
     let box = row.querySelector(`:scope > .${SIDEBAR_TREE_ACTIONS_CLASS}`);
-    if (native && actions.length === 0) {
+    if ((native || !allowHeaderMenu) && actions.length === 0) {
       box?.remove();
       return;
     }
@@ -1786,7 +1759,8 @@
       syncActions(
         found.row,
         currentHandlers.get(container)?.native(found.threadId) ?? null,
-        labels.actions
+        labels.actions,
+        currentHandlers.get(container)?.canOpenHeaderMenu?.(found.threadId)
       );
     };
     container.addEventListener("mouseover", offerActions, { signal });
@@ -2356,9 +2330,10 @@
       const host = row.element.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`);
       if (!host) continue;
       const harnessId = host.getAttribute(AGENT_ICON_ATTRIBUTE);
-      if (!harnessId || icons.has(harnessId)) continue;
+      const key = JSON.stringify([row.hostId, harnessId]);
+      if (!harnessId || icons.has(key)) continue;
       const graphic = host.querySelector(":scope > img, :scope > svg");
-      if (graphic) icons.set(harnessId, graphic);
+      if (graphic) icons.set(key, graphic);
     }
     return icons;
   }
@@ -2391,7 +2366,41 @@
     })();
     const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
     let disposed = false;
-    let history = null;
+    let remoteObserver;
+    const newRemoteWatch = () => ({
+      stop: () => {
+      },
+      tree: null,
+      unread: {},
+      unreadKey: "",
+      unreadRevision: 0,
+      stopUnread: () => {
+      }
+    });
+    function receiveRemoteUnread(host, entry, ids) {
+      const key = JSON.stringify(ids.sort());
+      if (entry.unreadKey === key) return;
+      const revision = ++entry.unreadRevision;
+      entry.unreadKey = key;
+      entry.stopUnread();
+      entry.stopUnread = () => {
+      };
+      entry.unread = {};
+      if (!ids.length || !api.threads.watchUnread) return;
+      const stop = api.threads.watchUnread(
+        ids,
+        (values) => {
+          if (disposed || remoteWatches.get(host) !== entry || entry.unreadRevision !== revision)
+            return;
+          entry.unread = values;
+          scheduleApply();
+        },
+        { hostId: host }
+      );
+      if (remoteWatches.get(host) === entry && entry.unreadRevision === revision)
+        entry.stopUnread = stop;
+      else stop();
+    }
     const historyIds = /* @__PURE__ */ new Map();
     const remoteWatches = /* @__PURE__ */ new Map();
     function reconcileRemoteRows(rows) {
@@ -2405,17 +2414,42 @@
       for (const [host, entry] of remoteWatches)
         if (!hosts.has(host)) {
           remoteWatches.delete(host);
+          entry.stopUnread();
           entry.stop();
         }
+      if (hosts.size && !remoteObserver && view.MutationObserver) {
+        remoteObserver = new view.MutationObserver((changes) => {
+          if (changes.some(({ target }) => target instanceof view.Element && hostsInSidebar(target)))
+            scheduleApply();
+        });
+        remoteObserver.observe(root.documentElement, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: [
+            "aria-busy",
+            "data-app-action-sidebar-thread-host-id",
+            "data-app-action-sidebar-thread-id",
+            "data-app-action-sidebar-thread-selected",
+            "data-app-action-sidebar-thread-pinned"
+          ]
+        });
+      } else if (!hosts.size && remoteObserver) {
+        remoteObserver.disconnect();
+        remoteObserver = void 0;
+      }
+      function hostsInSidebar(el) {
+        const row = el.closest("[data-app-action-sidebar-thread-row]");
+        return !!row && (remoteWatches.has(row.getAttribute("data-app-action-sidebar-thread-host-id") ?? "") || observedRows.some((r) => r.element === row && r.hostId && remoteWatches.has(r.hostId)));
+      }
       for (const host of hosts) {
         if (remoteWatches.has(host)) continue;
-        const entry = { stop: () => {
-        }, tree: null };
+        const entry = newRemoteWatch();
         remoteWatches.set(host, entry);
         try {
           entry.stop = watch(host, (value) => {
             if (disposed || api.signal.aborted || remoteWatches.get(host) !== entry) return;
             entry.tree = value ? liveHistory(host, value) : null;
+            receiveRemoteUnread(host, entry, Object.keys(value?.nodes ?? {}));
             apply();
           });
         } catch {
@@ -2426,7 +2460,11 @@
     const releaseRemoteWatches = () => {
       const entries = [...remoteWatches.values()];
       remoteWatches.clear();
-      for (const entry of entries) entry.stop();
+      remoteObserver?.disconnect();
+      for (const entry of entries) {
+        entry.stopUnread();
+        entry.stop();
+      }
     };
     let observedRows = [];
     let snapshot;
@@ -2497,7 +2535,11 @@
     };
     const navigate = (threadId) => {
       if (isHistoryKey(threadId)) {
-        nativeRow(threadId)?.click();
+        const ref = historyIds.get(threadId);
+        if (ref)
+          void api.navigate.openThread(ref.id, { hostId: ref.host }).catch((err) => {
+            if (!api.signal.aborted) console.warn("Unable to open remote Thread", err);
+          });
         return;
       }
       void api.navigate.openThread(threadId).catch((error) => {
@@ -2626,6 +2668,7 @@
       open: navigate,
       native: nativeRow,
       menu: openMenu,
+      canOpenHeaderMenu: (id) => !isHistoryKey(id),
       toggleHandoff
     };
     const stopWatch = (watch) => {
@@ -2682,13 +2725,12 @@
       if (disposed || api.signal.aborted) return;
       let parents = snapshot?.parents ?? {};
       const nodes = { ...snapshot?.nodes };
-      const remoteTitles = /* @__PURE__ */ new Map();
       const { mounted, sharedItems } = localMountedRows();
-      const sources = api.threads.watchHostTree ? [...remoteWatches.values()].flatMap((entry) => entry.tree ? [entry.tree] : []) : history ? [history] : [];
+      const sources = [...remoteWatches.values()].flatMap((entry) => entry.tree ? [entry.tree] : []);
       historyIds.clear();
-      for (const history2 of sources) {
+      for (const history of sources) {
         const remote = projectHistory(
-          history2,
+          history,
           observedRows,
           (row) => {
             const item = row.element.closest('[role="listitem"]');
@@ -2699,16 +2741,18 @@
         mounted.push(...remote.mounted);
         parents = { ...parents, ...remote.parents };
         for (const [key, id] of remote.rawIds) {
-          historyIds.set(key, { host: history2.hostId, id });
-          const node = history2.nodes?.[id];
+          historyIds.set(key, { host: history.hostId, id });
+          const node = history.nodes[id];
           if (node) nodes[key] = node;
-          const title = history2.titles.get(id);
-          if (title) remoteTitles.set(key, title);
         }
       }
       const rows = byThread(mounted);
       nativeRows = rows;
       const sampledIcons = collectSampledIcons(observedRows);
+      const unreadOf = (id) => {
+        const ref = historyIds.get(id);
+        return ref ? remoteWatches.get(ref.host)?.unread[ref.id] === true : unread.get(id) === true;
+      };
       const current = openThreadId(rows);
       if (current === null || !Object.hasOwn(parents, current)) expandedForThreadId = null;
       else if (current !== expandedForThreadId) {
@@ -2740,7 +2784,7 @@
           deleted: corroborated.has(threadId) ? false : isDeleted(threadId, node, rows),
           // The newest delegation first; Threads without a delegation time keep their id order.
           order: delegationOrder(delegationTimes, threadId),
-          unread: unread.get(threadId) === true
+          unread: unreadOf(threadId)
         });
       }
       for (const [threadId, status] of Object.entries(handoffs.statuses)) {
@@ -2750,17 +2794,7 @@
           archived: false,
           deleted: false,
           order: delegationOrder(delegationTimes, threadId),
-          unread: unread.get(threadId) === true
-        });
-      }
-      for (const id of historyIds.keys()) {
-        if (threads.has(id)) continue;
-        threads.set(id, {
-          status: "unknown",
-          archived: false,
-          deleted: false,
-          order: 0,
-          unread: false
+          unread: unreadOf(threadId)
         });
       }
       displayedParents = parents;
@@ -2781,10 +2815,10 @@
         if (!row.renderable && (plan?.kind === "root" || plan?.kind === "virtual"))
           broken.add(`${row.list}\0${plan.tree.threadId}`);
       }
-      const harnessInfo = (harnessId) => {
-        const described = api.harnesses.describe(harnessId);
+      const harnessInfo = (harnessId, hostId) => {
+        const described = hostId === "local" ? api.harnesses.describe(harnessId) : api.harnesses.describe(harnessId, { hostId });
         const name = described?.name ?? (harnessId === "codex" ? "Codex" : harnessId);
-        const sampled = sampledIcons.get(harnessId);
+        const sampled = sampledIcons.get(JSON.stringify([hostId, harnessId]));
         const iconUrl = described?.icon;
         return {
           name,
@@ -2799,10 +2833,10 @@
         const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
         const fallback = !node && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
         const harnessId = node?.harnessId ?? fallback?.agent ?? nativeAgent(threadId) ?? "codex";
-        const harness = harnessInfo(harnessId);
+        const harness = harnessInfo(harnessId, historyIds.get(threadId)?.host ?? "local");
         const describedTitle = node ? node.title?.trim() || void 0 : fallback?.title?.trim() || void 0;
         return {
-          title: nativeTitle(threadId) ?? describedTitle ?? remoteTitles.get(threadId) ?? harness.name,
+          title: nativeTitle(threadId) ?? describedTitle ?? harness.name,
           agent: harnessId,
           harness,
           current: threadId === current,
@@ -2885,16 +2919,6 @@
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
       lastTouchedRows = touched;
-      if (historyIds.size) {
-        for (const row of root.querySelectorAll(
-          "[data-codexhost-sidebar-tree-node]"
-        )) {
-          const key = row.getAttribute("data-codexhost-sidebar-tree-node") ?? "";
-          if (!isHistoryKey(key)) continue;
-          if (rows.has(key)) row.removeAttribute("aria-disabled");
-          else row.setAttribute("aria-disabled", "true");
-        }
-      }
     };
     const scheduleApply = () => {
       if (disposed || api.signal.aborted || applyScheduled) return;
@@ -2936,11 +2960,6 @@
       attributeFilter: [
         ACTIVE_ATTRIBUTE2,
         TITLE_ATTRIBUTE,
-        "data-app-action-sidebar-thread-id",
-        "data-app-action-sidebar-thread-host-id",
-        "data-app-action-sidebar-thread-selected",
-        "data-app-action-sidebar-thread-pinned",
-        "aria-busy",
         COMPOSER_THREAD_ATTRIBUTE,
         AGENT_ICON_ATTRIBUTE,
         "data-app-action-sidebar-project-collapsed",
@@ -2964,7 +2983,6 @@
       const storage2 = api.storage;
       if (typeof storage2?.get !== "function" || typeof storage2.onChange !== "function") return;
       const applySettings = (values) => {
-        history = parseHistory(values.sshHistory);
         showPathColor(pathColorOf(values));
         scheduleApply();
       };

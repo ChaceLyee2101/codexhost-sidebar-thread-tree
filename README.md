@@ -47,7 +47,7 @@ It shares the sidebar badge slot with Sidebar Delegation Badges, so only one of 
 
 ## How it behaves
 
-- **Never changes a Thread on its own.** Ownership, execution, titles, pinning, archiving and the sidebar's order stay with you and codexhost, and SSH history grouping is opt-in.
+- **Never changes a Thread on its own.** Ownership, execution, titles, pinning, archiving and the sidebar's order stay with you and codexhost.
 - **Leaves the sidebar's own rows intact.** The extension never moves or wraps the sidebar's rows. On Desktop it lays its toggle over the agent icon and adds its own rows inside the row's list item. On Web, a row shown next to its handoff is a copy of Web's row, rebuilt whenever Web changes it, while Web's row stays in place, hidden. Rows are hidden only through extension marks. On Web, extension marks also pick out the guides of the open Thread's tree and of the way to it, and a parent's icon and arrow change places through styles alone. Turn the extension off and the sidebar is exactly as before.
 - **Uses the sidebar's own actions.** A row the extension draws hands pin, rename and archive to the Thread's own row, so they behave exactly as on that row. On Desktop, a Thread without a Desktop row, for example one started in a folder that is not a project or one beyond **Show more**, has no row menu to hand them to. Its **…** button and right-click open the Thread, then Desktop's own **Chat actions** menu in the header, which also offers delete. That menu opens only once the main view shows the Thread, so it never acts on another one.
 - **Stays on your machine, with no process of its own.** Parent links, handoffs, agents and live status come from codexhost through its extension API (`threads.watchTree` and `harnesses.describe` on Desktop and Web, `sidebar.observeRows` and `threads.watchUnread` on Desktop), and codexhost sends a new tree when they change. On Web, codexhost also tells the extension which Thread is open (`session`). Another extension can also report handoffs between Threads it started, through the `codexhost:thread-links` page event on `document`; this extension asks for a resend with `codexhost:thread-links:request` when it starts. Every snapshot is checked strictly and only changes which Threads the sidebar draws joined. Without such an extension nothing changes. The extension runs no backend and reads none of codexhost's files. Nothing leaves this machine. The extension keeps only which trees you expanded yourself, in this Desktop's local storage. On Desktop and Web alike, it also reads the color picked under **Lines of the open Thread's tree** from the extension's settings (`storage`), which codexhost keeps.
@@ -56,21 +56,7 @@ It shares the sidebar badge slot with Sidebar Delegation Badges, so only one of 
 
 Use compatible CodexHost builds on both Desktop and the SSH server so the listener includes delegations from its shared Host. On Desktop hosts that expose `threads.watchHostTree`, visible SSH rows subscribe to their own host. The original parent row folds existing and newly delegated children as updates arrive. Running and waiting children keep their native rows. Disconnecting clears the previous projection, and reconnecting supplies a fresh tree. No manual ID list is required.
 
-On older hosts, a manual snapshot is available. In the extension settings, paste a snapshot into **Historical SSH delegations (JSON)**. Use the connected host’s exact `hostId` and confirmed child-to-parent UUIDs. Include only historical children you want folded. A saved mapping describes ancestry and does not track whether a task has resumed. Clear the field to remove the grouping.
-
-```json
-{
-  "hostId": "remote-ssh-discovered:example",
-  "parents": {
-    "00000000-0000-4000-8000-000000000002": "00000000-0000-4000-8000-000000000001"
-  },
-  "titles": {
-    "00000000-0000-4000-8000-000000000002": "Review results"
-  }
-}
-```
-
-The fold attaches to the original parent row. Opening a mounted child uses its native row on that SSH host. An optional title lets an unmounted child appear as read-only text. Without its parent row, a child stays in the regular list. The extension opens no SSH connection and creates no extra section.
+Older hosts retain their local tree. SSH children open on their own connected host, including when Desktop has not mounted the native child row.
 
 ![Original SSH parent and child in an isolated Desktop fixture](assets/ssh-history.png)
 

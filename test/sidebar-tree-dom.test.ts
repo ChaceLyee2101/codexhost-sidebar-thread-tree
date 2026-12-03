@@ -120,6 +120,7 @@ afterEach(() => {
 
 /** A subscription to the host's `watchUnread`, as codexhost 0.31.0 and later offer it. */
 interface UnreadSubscription {
+  host: string;
   ids: string[];
   deliver(snapshot: DesktopThreadUnreadSnapshot): void;
   stopped: boolean;
@@ -163,9 +164,10 @@ function createHarness(
       },
       ...(host.watchUnread
         ? {
-            watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void) {
+            watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void, options?: {hostId?:string}) {
               const subscription: UnreadSubscription = {
                 ids: [...threadIds],
+                host: options?.hostId ?? "local",
                 deliver: cb,
                 stopped: false,
               };
@@ -5458,98 +5460,85 @@ describe("the open Thread's tree on Desktop", () => {
   });
 });
 
-it("folds configured SSH history on the original host row and opens that host's native child", async () => {
-  const hostId = "remote-ssh-discovered:example";
-  const parentId = "00000000-0000-4000-8000-000000000001";
-  const childId = "00000000-0000-4000-8000-000000000002";
-  const config = {
-    sshHistory: JSON.stringify({
-      hostId,
-      parents: { [childId]: parentId },
-      titles: { [childId]: "Historical child" },
-    }),
-  };
-  let change: (settings: Record<string, unknown>) => void = () => {};
-  const harness = createHarness(
+it("opens unmounted SSH children on the owning Host and reports isolated unread marks and icons", async () => {
+  const hosts = ["remote-ssh:one", "remote-ssh-codex-managed:two"];
+  const callbacks = new Map<string, (tree: ThreadTreeSnapshot | null) => void>();
+  const h = createHarness(
+    {},
+    {
+      watchUnread: true,
+      watchHostTree(host, fn) {
+        callbacks.set(host, fn);
+        return () => {};
+      },
+    },
+  );
+  const roots = hosts.map((host) => {
+    const list = document.createElement("div");
+    document.body.append(list);
+    const p = makeListRow(list, "parent", "Parent", {
+      hostId: host,
+      isLocal: false,
+      agentIcon: "pi",
+    });
+    p.row.element.dataset.appActionSidebarThreadHostId = host;
+    p.row.element.dataset.appActionSidebarThreadId = "local:parent";
+    p.icon.querySelector("img")!.src = "https://example.invalid/" + encodeURIComponent(host);
+    return p;
+  });
+  h.setRows(roots.map((p) => p.row));
+  const tree = threadTreeSnapshotSchema.parse({
+    revision: 1,
+    truncated: false,
+    parents: { child: "parent" },
+    nodes: {
+      parent: makeNode(PI, "idle", "Parent"),
+      child: makeNode(PI, "idle", "Child"),
+    },
+  });
+  for (const cb of callbacks.values()) cb(tree);
+  const [one, two] = roots;
+  const [first, second] = hosts;
+  const sub = must(h.unreadSubscriptions.find((s) => s.host === second));
+  sub.deliver({ child: true, parent: false });
+  await settle();
+  expect(one!.item.querySelector(".cxh-tree-summary")?.textContent).not.toMatch(/unread/i);
+  expect(two!.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
+  for (const [index, root] of roots.entries()) {
+    must(root.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).click();
+    const child = must(root.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`));
+    expect(child.getAttribute("aria-disabled")).not.toBe("true");
+    expect(child.querySelector("img")?.getAttribute("src")).toBe(
+      "https://example.invalid/" + encodeURIComponent(hosts[index]!),
+    );
+    child.click();
+    expect(h.openThread).toHaveBeenLastCalledWith("child", { hostId: hosts[index] });
+  }
+  callbacks.get(second!)!(null);
+  expect(sub.stopped).toBe(true);
+  sub.deliver({ child: true });
+  await settle();
+  expect(two!.item.querySelector(".cxh-tree-summary")).toBeNull();
+  expect(callbacks.has(first!)).toBe(true);
+});
+
+it("keeps remote rows flat on an older Host even when obsolete settings remain", async () => {
+  const h = createHarness(
     {},
     {
       storage: {
-        get: async () => config,
-        set: async (values) => values,
-        onChange(fn) {
-          change = fn;
-          return () => {};
-        },
+        get: async () => ({ sshHistory: '{"hostId":"remote-ssh:old"}' }),
+        set: async (v) => v,
+        onChange: () => () => {},
       },
     },
   );
   const list = document.createElement("div");
   document.body.append(list);
-  const remote = (id: string, title: string, host = hostId) => {
-    const r = makeListRow(list, id, title, { hostId: host, isLocal: false });
-    r.row.element.setAttribute(
-      "data-app-action-sidebar-thread-id",
-      "local:" + id,
-    );
-    r.row.element.setAttribute("data-app-action-sidebar-thread-host-id", host);
-    return r;
-  };
-  const child = remote(childId, "Historical child"),
-    parent = remote(parentId, "Research plan");
-  const other = remote(childId, "Another host", "remote-ssh-discovered:other");
-  const clicked = vi.fn();
-  child.row.element.addEventListener("click", clicked);
-  harness.setRows([child.row, parent.row, other.row]);
-  harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+  const child = makeListRow(list, "child", "Child", { isLocal: false, hostId: "remote-ssh:old" });
+  h.setRows([child.row]);
+  h.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
   await settle();
-  const toggle = parent.row.element.querySelector<HTMLButtonElement>(
-    `[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`,
-  );
-  expect(toggle?.getAttribute("aria-expanded")).toBe("false");
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(
-    true,
-  );
-  expect(other.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(
-    false,
-  );
-  toggle?.click();
-  const drawn = must(
-    parent.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`),
-  );
-  drawn.click();
-  expect(clicked).toHaveBeenCalledOnce();
-  expect(harness.openThread).not.toHaveBeenCalled();
-  child.row.element.setAttribute(
-    "data-app-action-sidebar-thread-pinned",
-    "true",
-  );
-  await settle();
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(
-    false,
-  );
-  child.row.element.removeAttribute("data-app-action-sidebar-thread-pinned");
-  harness.setRows([child.row, other.row]);
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(
-    false,
-  );
-  harness.setRows([parent.row]);
-  const restored = must(
-    parent.row.element.querySelector<HTMLButtonElement>(
-      `[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`,
-    ),
-  );
-  if (restored.getAttribute("aria-expanded") !== "true") restored.click();
-  const label = must(
-    parent.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`),
-  );
-  expect(label.textContent).toContain("Historical child");
-  expect(label.getAttribute("aria-disabled")).toBe("true");
-  label.click();
-  expect(harness.openThread).not.toHaveBeenCalled();
-  harness.setRows([child.row, parent.row, other.row]);
-  change({ sshHistory: "" });
-  await settle();
-  expect(
-    parent.row.element.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`),
-  ).toBeNull();
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  expect(h.openThread).not.toHaveBeenCalled();
 });
