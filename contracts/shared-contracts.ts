@@ -108,7 +108,7 @@ export interface DesktopExtensionApiV1 {
     ): () => void;
   };
   navigate: { openThread(threadId: string, options?: {hostId?: string}): Promise<void> };
-  harnesses: { describe(harnessId: string, options?: {hostId?: string}): { name: string; icon?: string } | undefined };
+  harnesses: { onChange?(listener:(hostId:string)=>void):()=>void; describe(harnessId: string, options?: {hostId?: string}): { name: string; icon?: string } | undefined };
   dom: {
     mount(
       node: Element,

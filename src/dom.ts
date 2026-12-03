@@ -232,7 +232,7 @@ export interface SidebarThreadTreeHandlers {
    * The Thread's own Desktop row when Desktop has it mounted, even hidden. Rows codexhost draws
    * hand Desktop's row actions (pin, rename, archive) to it, so they act as Desktop's own do.
    */
-  native(threadId: string): HTMLElement | null;
+  native(threadId: string, source?:Element): HTMLElement | null;
   canOpenHeaderMenu?(threadId: string): boolean;
   /**
    * Opens Desktop's own menu of a Thread that has no Desktop row, such as a delegated Thread
@@ -1252,7 +1252,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
     if (!found || !labels || !found.row.hasAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE)) return;
     syncActions(
       found.row,
-      currentHandlers.get(container)?.native(found.threadId) ?? null,
+      currentHandlers.get(container)?.native(found.threadId,found.row) ?? null,
       labels.actions,
       currentHandlers.get(container)?.canOpenHeaderMenu?.(found.threadId),
     );
@@ -1269,7 +1269,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
       const found = rowOf(event.target);
       if (!found) return;
       const handlers = currentHandlers.get(container);
-      const native = handlers?.native(found.threadId);
+      const native = handlers?.native(found.threadId,found.row);
       if (native) replay(native, "contextmenu", event);
       else handlers?.menu(found.threadId, found.row);
     },
@@ -1290,7 +1290,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
       if (!row || !threadId || row.getAttribute("aria-current") !== "page") return;
       const title = currentHandlers
         .get(container)
-        ?.native(threadId)
+        ?.native(threadId,container)
         ?.querySelector(NATIVE_TITLE_SELECTOR);
       if (title) replay(title, "dblclick", event);
     },
@@ -1326,7 +1326,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
         );
         if (threadId)
           pressNativeAction(
-            handlers.native(threadId),
+            handlers.native(threadId,container),
             action.getAttribute(SIDEBAR_TREE_ACTION_ATTRIBUTE) ?? "",
           );
         return;

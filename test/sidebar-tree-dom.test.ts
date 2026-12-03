@@ -84,9 +84,11 @@ it("updates real SSH parent rows when remote delegations arrive, finish, disappe
   const hidden = () => c.item.hasAttribute("data-cx-sidebar-thread-tree-hidden");
   emit(tree("idle", false));
   expect(hidden()).toBe(false);
+  c.row.element.setAttribute("aria-busy","true");
   emit(tree("running"));
   expect(hidden()).toBe(false);
   expect(p.row.element.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).not.toBeNull();
+  c.row.element.removeAttribute("aria-busy");
   emit(tree("idle"));
   expect(hidden()).toBe(true);
   expect(other.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
@@ -131,7 +133,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function createHarness(
   options: SidebarThreadTreeOptions = {},
-  host: { watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
+  host: { unreadThrows?: boolean; watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
 ) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
@@ -165,15 +167,17 @@ function createHarness(
       ...(host.watchUnread
         ? {
             watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void, options?: {hostId?:string}) {
+              if(host.unreadThrows) throw new Error("optional unread unavailable");
+              let last:DesktopThreadUnreadSnapshot | undefined;
               const subscription: UnreadSubscription = {
                 ids: [...threadIds],
                 host: options?.hostId ?? "local",
-                deliver: cb,
+                deliver(values) {if(subscription.stopped || last && threadIds.every(id=>last?.[id]===values[id]))return;last=values;cb(values);},
                 stopped: false,
               };
               unreadSubscriptions.push(subscription);
               // codexhost reports every Thread as unknown at once, then the native state.
-              cb(Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))));
+              subscription.deliver(Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))));
               return () => {
                 subscription.stopped = true;
               };
@@ -5499,6 +5503,11 @@ it("opens unmounted SSH children on the owning Host and reports isolated unread 
   for (const cb of callbacks.values()) cb(tree);
   const [one, two] = roots;
   const [first, second] = hosts;
+  const portal=document.createElement("div");
+  portal.setAttribute("data-above-composer-conversation-id","child");
+  document.body.append(portal);
+  h.setRows(roots.map(p=>p.row));
+  expect(roots.every(p=>p.item.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`))).toBe(true);
   const sub = must(h.unreadSubscriptions.find((s) => s.host === second));
   sub.deliver({ child: true, parent: false });
   await settle();
@@ -5541,4 +5550,100 @@ it("keeps remote rows flat on an older Host even when obsolete settings remain",
   await settle();
   expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   expect(h.openThread).not.toHaveBeenCalled();
+});
+
+it("draws reachable SSH grandchildren newest-first even when unread subscriptions fail", () => {
+  const host = "remote-ssh:example";
+  let publish!: (tree: ThreadTreeSnapshot | null) => void;
+  const h = createHarness(
+    {},
+    {
+      watchUnread: true,
+      unreadThrows: true,
+      watchHostTree(_host, cb) {
+        publish = cb;
+        return () => {};
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const parent = makeListRow(list, "root", "Root", { hostId: host, isLocal: false });
+  parent.row.element.dataset.appActionSidebarThreadHostId = host;
+  parent.row.element.dataset.appActionSidebarThreadId = "local:root";
+  h.setRows([parent.row]);
+  publish(
+    threadTreeSnapshotSchema.parse({
+      revision: 1,
+      truncated: false,
+      parents: { middle: "root", a: "middle", z: "middle" },
+      delegations: { a: { createdAtMs: 1 }, z: { createdAtMs: 2 } },
+      nodes: {
+        root: makeNode(CODEX, "idle", "Root"),
+        middle: makeNode(CODEX, "idle", "Middle"),
+        a: makeNode(CODEX, "idle", "Older"),
+        z: makeNode(CODEX, "waiting", "Newer"),
+      },
+    }),
+  );
+  must(parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).click();
+  must(
+    parent.item.querySelector<HTMLButtonElement>(
+      `.cxh-tree-children [${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`,
+    ),
+  ).click();
+  expect(
+    [...parent.item.querySelectorAll(".cxh-tree-children .cxh-tree-title")].map(
+      (n) => n.textContent,
+    ),
+  ).toEqual(["Middle", "Newer", "Older"]);
+});
+
+it("keeps known unread markers while replacing the projected set, then accepts invalidation", async () => {
+  const host = "remote-ssh:example";
+  let publish!: (s: ThreadTreeSnapshot | null) => void;
+  const h = createHarness(
+    {},
+    {
+      watchUnread: true,
+      watchHostTree(_host, cb) {
+        publish = cb;
+        return () => {};
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const r = makeListRow(list, "root", "Root", { hostId: host, isLocal: false });
+  r.row.element.dataset.appActionSidebarThreadHostId = host;
+  r.row.element.dataset.appActionSidebarThreadId = "root";
+  h.setRows([r.row]);
+  const emit = (ids: string[]) =>
+    publish(
+      threadTreeSnapshotSchema.parse({
+        revision: 1,
+        truncated: false,
+        parents: { ...Object.fromEntries(ids.map((id) => [id, "root"])), orphan: "unmounted" },
+        nodes: Object.fromEntries(
+          ["root", "orphan", "unmounted", ...ids].map((id) => [id, makeNode(CODEX, "idle", id)]),
+        ),
+      }),
+    );
+  emit(["a"]);
+  const first = must(h.unreadSubscriptions.at(-1));
+  expect(first.ids.sort()).toEqual(["a", "root"]);
+  first.deliver({ a: true, root: false });
+  await settle();
+  emit(["a", "b"]);
+  expect(first.stopped).toBe(false);
+  expect(r.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
+  const second = must(h.unreadSubscriptions.at(-1)); // A real Host de-duplicates its initial all-null reply. Only the old reporting
+  // subscription signals the transition from unread to unknown at an account switch.
+  first.deliver({ a: null, root: null });
+  await settle();
+  expect(r.item.querySelector(".cxh-tree-summary")?.textContent).not.toMatch(/unread/i);
+  second.deliver({ a: false, b: true, root: false });
+  await settle();
+  expect(first.stopped).toBe(true);
+  expect(r.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
 });

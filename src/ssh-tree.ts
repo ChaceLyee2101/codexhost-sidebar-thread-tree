@@ -1,38 +1,42 @@
-import type { DesktopSidebarRow, ThreadTreeSnapshot,ThreadTreeNode } from "@codexhost/shared-contracts";
+import type {
+  DesktopSidebarRow,
+  ThreadTreeSnapshot,
+  ThreadTreeNode,
+} from "@codexhost/shared-contracts";
+
+import { delegationTimesOfTree } from "./delegation.js";
 
 export interface History {
   hostId: string;
   parents: Map<string, string>;
-  titles: Map<string, string>;
-  nodes: Readonly<Record<string,ThreadTreeNode>>;
+  children: Map<string, string[]>;
+  times: ReadonlyMap<string, number>;
+  nodes: Readonly<Record<string, ThreadTreeNode>>;
 }
 
 /** The remote owner is authoritative. Rebuild on each snapshot, including removed edges. */
 export function liveHistory(hostId: string, tree: ThreadTreeSnapshot): History {
   const nodes: Readonly<Record<string, ThreadTreeNode>> = tree.nodes;
-  const parents = new Map<string, string>(),
-    titles = new Map<string, string>();
+  const parents = new Map<string, string>();
+  const children = new Map<string, string[]>();
   for (const [child, parent] of Object.entries(tree.parents)) {
     const node = nodes[child],
       owner = nodes[parent];
     if (!node || !owner || node.archived || owner.archived) continue;
     parents.set(child, parent);
-    if (node.title) titles.set(child, node.title);
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(child);
+    else children.set(parent, [child]);
   }
-  return { hostId, parents, titles, nodes };
+  return { hostId, parents, children, times: delegationTimesOfTree(tree), nodes };
 }
 const rawId = (id: string | null) => id?.replace(/^local:/u, "") ?? "";
 const prefix = "sidebar-ssh-history:";
-export const historyKey = (host: string, id: string) =>
-  prefix + JSON.stringify([host, id]);
+export const historyKey = (host: string, id: string) => prefix + JSON.stringify([host, id]);
 export const isHistoryKey = (id: string) => id.startsWith(prefix);
 
 /** Require both the observed identity and the current native DOM identity after row recycling. */
-export function matchesHistoryRow(
-  row: DesktopSidebarRow,
-  host: string,
-  id: string,
-): boolean {
+export function matchesHistoryRow(row: DesktopSidebarRow, host: string, id: string): boolean {
   const el = row.element;
   return (
     row.isConnected() &&
@@ -48,63 +52,57 @@ export function projectHistory(
   history: History,
   observed: readonly DesktopSidebarRow[],
   usable: (row: DesktopSidebarRow) => boolean,
-  open: ReadonlySet<string>,
 ) {
-  const key = (id: string) => historyKey(history.hostId, id);
-  const candidates = new Map<string, DesktopSidebarRow | null>();
+  const { hostId, nodes } = history;
+  const lists = new Map<Element, Map<string, DesktopSidebarRow | null>>();
+  const pinned = new Set<string>();
   for (const row of observed) {
     const id = rawId(row.threadId);
-    if (matchesHistoryRow(row, history.hostId, id))
-      candidates.set(id, candidates.has(id) ? null : row);
+    if (
+      (!history.parents.has(id) && !history.children.has(id)) ||
+      !matchesHistoryRow(row, hostId, id)
+    )
+      continue;
+    const list = row.element.closest('[role="listitem"]')?.parentElement;
+    if (!list) continue;
+    if (row.element.getAttribute("data-app-action-sidebar-thread-pinned") === "true")
+      pinned.add(id);
+    let rows = lists.get(list);
+    if (!rows) lists.set(list, (rows = new Map()));
+    rows.set(id, rows.has(id) || !usable(row) ? null : row);
   }
-  const rows = new Map<string, DesktopSidebarRow>();
   const parents: Record<string, string> = {};
   const rawIds = new Map<string, string>();
-  for (const [child, parent] of history.parents) {
-    const c = candidates.get(child);
-    const p = candidates.get(parent);
-    if (
-      !p ||
-      !usable(p) ||
-      c === null ||
-      open.has(child) ||
-      open.has("local:" + child)
-    )
-      continue;
-    if (!c) {
-      if (history.titles.has(child)) {
-        parents[key(child)] = key(parent);
-        rows.set(key(parent), p);
-        rawIds.set(key(parent), parent);
-        rawIds.set(key(child), child);
+  const mounted: Array<{ threadId: string; element: HTMLElement }> = [];
+  const keys = (id: string) => historyKey(hostId, id);
+  for (const rows of lists.values()) {
+    // Starting at real roots prevents the planner from replacing an orphan row in a different list.
+    const queue = [...rows.keys()].filter(
+      (id) => rows.get(id) && !history.parents.has(id) && history.children.has(id),
+    );
+    const added = new Set<string>();
+    function add(id: string) {
+      const key = keys(id);
+      rawIds.set(key, id);
+      const row = rows.get(id);
+      if (row && !added.has(id)) {
+        mounted.push({ threadId: key, element: row.element });
+        added.add(id);
       }
-      continue;
+      return key;
     }
-    if (!usable(c)) continue;
-    const container = (r: DesktopSidebarRow) =>
-      r.element.closest('[role="listitem"]')?.parentElement;
-    if (!container(c) || container(c) !== container(p)) continue;
-    if (
-      c.element.matches(
-        '[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-pinned="true"]',
-      ) ||
-      c.element.contains(c.element.ownerDocument.activeElement) ||
-      c.element.matches('[aria-busy="true"]') ||
-      c.element.querySelector('[aria-busy="true"],[role="progressbar"]')
-    )
-      continue;
-    parents[key(child)] = key(parent);
-    for (const [id, row] of [
-      [parent, p],
-      [child, c],
-    ] as const) {
-      rows.set(key(id), row);
-      rawIds.set(key(id), id);
+    for (let i = 0; i < queue.length; i++) {
+      const parent = queue[i]!;
+      for (const child of history.children.get(parent) ?? []) {
+        const row = rows.get(child);
+        if (row === null || pinned.has(child)) continue;
+        const node = nodes[child];
+        if (!node || (!row && !node.title && node.status === "unknown")) continue;
+        const parentKey = add(parent);
+        parents[add(child)] = parentKey;
+        queue.push(child);
+      }
     }
   }
-  // The planner anchors each tree at its first row. Prefer the actual root even when a child is newer.
-  const mounted = [...rows]
-    .sort(([a], [b]) => Number(a in parents) - Number(b in parents))
-    .map(([threadId, row]) => ({ threadId, element: row.element }));
   return { parents, mounted, rawIds };
 }

@@ -1,5 +1,7 @@
+import {createUnreadTracker} from "./unread-tracker.js";
 import {
   liveHistory,
+  historyKey,
   isHistoryKey,
   matchesHistoryRow,
   projectHistory,
@@ -9,7 +11,6 @@ import type {
   DesktopExtensionApiV1,
   DesktopExtensionStorageApi,
   DesktopSidebarRow,
-  DesktopThreadUnreadSnapshot,
   ThreadTreeNode,
   ThreadTreeSnapshot,
   ThreadTreeStatus,
@@ -228,17 +229,6 @@ interface MountedRow {
   threadId: string;
 }
 
-/** One `api.threads.watchUnread` subscription. */
-interface UnreadWatch {
-  stop: () => void;
-}
-
-function sameUnread(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<string, boolean>) {
-  if (left.size !== right.size) return false;
-  for (const [threadId, unread] of left) if (right.get(threadId) !== unread) return false;
-  return true;
-}
-
 export function activate(
   api: DesktopExtensionApiV1,
   options: SidebarThreadTreeOptions = {},
@@ -261,42 +251,28 @@ export function activate(
   interface RemoteWatch {
     stop: () => void;
     tree: History | null;
-    unread: DesktopThreadUnreadSnapshot;
-    unreadKey: string;
-    unreadRevision: number;
-    stopUnread: () => void;
+    unread: ReadonlyMap<string, boolean>;
+    tracker: ReturnType<typeof createUnreadTracker>;
   }
   let remoteObserver: MutationObserver | undefined;
-  const newRemoteWatch = (): RemoteWatch => ({
-    stop: () => {},
-    tree: null,
-    unread: {},
-    unreadKey: "",
-    unreadRevision: 0,
-    stopUnread: () => {},
-  });
-  function receiveRemoteUnread(host: string, entry: RemoteWatch, ids: string[]) {
-    const key = JSON.stringify(ids.sort());
-    if (entry.unreadKey === key) return;
-    const revision = ++entry.unreadRevision;
-    entry.unreadKey = key;
-    entry.stopUnread();
-    entry.stopUnread = () => {};
-    entry.unread = {};
-    if (!ids.length || !api.threads.watchUnread) return;
-    const stop = api.threads.watchUnread(
-      ids,
-      (values) => {
-        if (disposed || remoteWatches.get(host) !== entry || entry.unreadRevision !== revision)
-          return;
-        entry.unread = values;
-        scheduleApply();
-      },
-      { hostId: host },
-    );
-    if (remoteWatches.get(host) === entry && entry.unreadRevision === revision)
-      entry.stopUnread = stop;
-    else stop();
+  function newRemoteWatch(host: string): RemoteWatch {
+    const entry: RemoteWatch = {
+      stop: () => {},
+      tree: null,
+      unread: new Map(),
+      tracker: createUnreadTracker(
+        api.threads.watchUnread
+          ? (ids, cb) => api.threads.watchUnread!(ids, cb, { hostId: host })
+          : undefined,
+        (values) => {
+          if (remoteWatches.get(host) === entry && !disposed) {
+            entry.unread = values;
+            scheduleApply();
+          }
+        },
+      ),
+    };
+    return entry;
   }
   const historyIds = new Map<string, { host: string; id: string }>();
   const remoteWatches = new Map<string, RemoteWatch>();
@@ -311,7 +287,7 @@ export function activate(
     for (const [host, entry] of remoteWatches)
       if (!hosts.has(host)) {
         remoteWatches.delete(host);
-        entry.stopUnread();
+        entry.tracker.clear();
         entry.stop();
       }
     if (hosts.size && !remoteObserver && view.MutationObserver) {
@@ -344,13 +320,14 @@ export function activate(
     }
     for (const host of hosts) {
       if (remoteWatches.has(host)) continue;
-      const entry = newRemoteWatch();
+      const entry = newRemoteWatch(host);
       remoteWatches.set(host, entry);
       try {
         entry.stop = watch(host, (value) => {
           if (disposed || api.signal.aborted || remoteWatches.get(host) !== entry) return;
           entry.tree = value ? liveHistory(host, value) : null;
-          receiveRemoteUnread(host, entry, Object.keys(value?.nodes ?? {}));
+          if (!value) entry.tracker.clear();
+
           apply();
         });
       } catch {
@@ -363,7 +340,7 @@ export function activate(
     remoteWatches.clear();
     remoteObserver?.disconnect();
     for (const entry of entries) {
-      entry.stopUnread();
+      entry.tracker.clear();
       entry.stop();
     }
   };
@@ -400,11 +377,6 @@ export function activate(
   let lastTouchedRows = new Set<HTMLElement>();
   /** Desktop's unread marks of the tree's Threads; a Thread whose state is unknown is absent. */
   let unread: ReadonlyMap<string, boolean> = new Map();
-  /** The Threads the newest watch covers, sorted and joined. */
-  let unreadKey = "";
-  /** The newest watch, and the one whose marks are shown. They differ while a new watch starts. */
-  let currentWatch: UnreadWatch | null = null;
-  let reportingWatch: UnreadWatch | null = null;
   /** The color the way to the open Thread is drawn in, from the extension's settings. */
   let pathColor: PathColor = "neutral";
   let stopSettings: (() => void) | null = null;
@@ -496,15 +468,39 @@ export function activate(
   };
 
   /** The open Thread: the Composer names it even when it has no sidebar row. */
-  const openThreadId = (rows: ReadonlyMap<string, HTMLElement[]>): string | null => {
-    const composers = composerThreadIds();
-    if (composers.size === 1) return [...composers][0] ?? null;
-    for (const [threadId, list] of rows) {
-      if (list.some((row) => row.getAttribute(ACTIVE_ATTRIBUTE) === "true")) return threadId;
+  const openThreadId = (): string | null => {
+    const active = new Set<string>();
+    for (const row of observedRows) {
+      if (
+        !row.threadId ||
+        !row.isConnected() ||
+        row.element.getAttribute(ACTIVE_ATTRIBUTE) !== "true"
+      )
+        continue;
+      const raw = row.threadId.replace(/^local:/u, "");
+      if (row.isLocal) active.add(raw);
+      else if (row.hostId && matchesHistoryRow(row, row.hostId, raw))
+        active.add(historyKey(row.hostId, raw));
     }
+    const composers = composerThreadIds();
+    if (composers.size === 1) {
+      const raw = [...composers][0]!.replace(/^local:/u, "");
+      const matches = [...active].filter(
+        (id) => id === raw || [...remoteWatches.keys()].some((host) => historyKey(host, raw) === id),
+      );
+      if (matches.length === 1) return matches[0]!;
+      if (
+        [...remoteWatches.values()].some(
+          (entry) => entry.tree && Object.hasOwn(entry.tree.nodes, raw),
+        ) ||
+        observedRows.some((row) => !row.isLocal && row.threadId?.replace(/^local:/u, "") === raw)
+      )
+        return null;
+      return raw;
+    }
+    if (active.size === 1) return [...active][0]!;
     return null;
   };
-
   const cancelScheduledApply = (): void => {
     if (!applyScheduled) return;
     applyScheduled = false;
@@ -551,7 +547,7 @@ export function activate(
 
   /** Each Thread's mounted Desktop rows, as of the latest pass. */
   let nativeRows = new Map<string, HTMLElement[]>();
-  const nativeRow = (threadId: string): HTMLElement | null => {
+  const nativeRow = (threadId: string, source?: Element): HTMLElement | null => {
     if (isHistoryKey(threadId)) {
       const ref = historyIds.get(threadId);
       if (!ref) return null;
@@ -559,7 +555,8 @@ export function activate(
       const matches = observedRows.filter((row) =>
         matchesHistoryRow(row, host, id),
       );
-      return matches.length === 1 ? (matches[0]?.element ?? null) : null;
+      const list=source?.closest('[role="listitem"]')?.parentElement;
+      return (list && matches.find(row=>row.element.closest('[role="listitem"]')?.parentElement===list)?.element) || matches[0]?.element || null;
     }
     return (
       nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null
@@ -637,66 +634,14 @@ export function activate(
     toggleHandoff,
   };
 
-  const stopWatch = (watch: UnreadWatch | null): void => {
-    try {
-      watch?.stop();
-    } catch {
-      // The host is unloading the extension and reclaims the watch itself.
-    }
-  };
-
-  const setUnread = (next: ReadonlyMap<string, boolean>): void => {
-    if (sameUnread(next, unread)) return;
-    unread = next;
-    scheduleApply();
-  };
-
-  /**
-   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
-   * a watch starts, so the previous watch keeps the marks until the new one knows something.
-   */
-  const watchUnread = (threadIds: readonly string[]): void => {
-    const threads = api.threads;
-    if (!threads.watchUnread || disposed || api.signal.aborted) return;
-    const ids = [...new Set(threadIds)].sort();
-    const key = ids.join("\n");
-    if (key === unreadKey) return;
-    unreadKey = key;
-    // A watch that never reported is replaced outright.
-    if (currentWatch !== reportingWatch) stopWatch(currentWatch);
-    currentWatch = null;
-    if (ids.length === 0) {
-      stopWatch(reportingWatch);
-      reportingWatch = null;
-      setUnread(new Map());
-      return;
-    }
-    const entry: UnreadWatch = { stop: () => undefined };
-    currentWatch = entry;
-    const receive = (snapshot: DesktopThreadUnreadSnapshot): void => {
-      if (disposed || (entry !== currentWatch && entry !== reportingWatch)) return;
-      const known = new Map<string, boolean>();
-      for (const [threadId, value] of Object.entries(snapshot)) {
-        // Null means Desktop's state is not known; it is not a read mark.
-        if (typeof value === "boolean") known.set(threadId, value);
-      }
-      if (entry !== reportingWatch) {
-        if (known.size === 0) return;
-        const previous = reportingWatch;
-        reportingWatch = entry;
-        if (previous !== null && previous !== entry) stopWatch(previous);
-      }
-      setUnread(known);
-    };
-    try {
-      entry.stop = threads.watchUnread(ids, receive);
-    } catch (error) {
-      // The host refused the watch, or is unloading the extension: no marks from it.
-      if (currentWatch === entry) currentWatch = null;
-      if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
-    }
-  };
-
+  const localUnread = createUnreadTracker(
+    api.threads.watchUnread ? (ids, cb) => api.threads.watchUnread!(ids, cb) : undefined,
+    (values) => {
+      unread = values;
+      if (!disposed && !api.signal.aborted) scheduleApply();
+    },
+  );
+  const watchUnread = localUnread.set;
   const apply = (): void => {
     cancelScheduledApply();
     if (disposed || api.signal.aborted) return;
@@ -705,6 +650,7 @@ export function activate(
     const nodes: Record<string, ThreadTreeNode> = { ...snapshot?.nodes };
     const { mounted, sharedItems } = localMountedRows();
     const sources = [...remoteWatches.values()].flatMap(entry => entry.tree ? [entry.tree] : []);
+    const remoteOrder=new Map<string,number>();
     historyIds.clear();
     for (const history of sources) {
       const remote = projectHistory(
@@ -720,12 +666,14 @@ export function activate(
             canRenderSidebarThreadTree(row.element)
           );
         },
-        composerThreadIds(),
       );
+      const entry=remoteWatches.get(history.hostId);
+      if(entry) entry.tracker.set([...remote.rawIds.values()]);
       mounted.push(...remote.mounted);
       parents = { ...parents, ...remote.parents };
       for (const [key, id] of remote.rawIds) {
         historyIds.set(key, { host: history.hostId, id });
+        const order=history.times.get(id); if(order!==undefined) remoteOrder.set(key,order);
         const node = history.nodes[id];
         if (node) nodes[key] = node;
 
@@ -737,9 +685,9 @@ export function activate(
 
     const unreadOf=(id:string)=>{
       const ref=historyIds.get(id);
-      return ref ? remoteWatches.get(ref.host)?.unread[ref.id]===true : unread.get(id)===true;
+      return ref ? remoteWatches.get(ref.host)?.unread.get(ref.id)===true : unread.get(id)===true;
     };
-    const current = openThreadId(rows);
+    const current = openThreadId();
     // Opening a Thread expands its ancestors once; they can be collapsed again afterwards.
     // They are expanded for this window only and not remembered: only what the user expands is.
     // They stay expanded after another Thread is opened, so rows never move under the pointer.
@@ -785,7 +733,7 @@ export function activate(
         archived: node.archived,
         deleted: corroborated.has(threadId) ? false : isDeleted(threadId, node, rows),
         // The newest delegation first; Threads without a delegation time keep their id order.
-        order: delegationOrder(delegationTimes, threadId),
+        order: historyIds.has(threadId) ? remoteOrder.get(threadId) ?? -1 : delegationOrder(delegationTimes, threadId),
         unread: unreadOf(threadId),
       });
     }
@@ -922,9 +870,17 @@ export function activate(
     const resolved = planned.map((row) => {
       const plan = plans.get(row.key) ?? PLAIN;
       // Keep the native monitoring row available until the remote owner confirms idle.
-      const keepNative = plan.kind === "hidden" && isHistoryKey(row.threadId) &&
-        nodes[row.threadId] !== undefined && nodes[row.threadId]?.status !== "idle";
-      return !row.renderable || keepNative ||
+      const keepNative =
+        plan.kind === "hidden" &&
+        isHistoryKey(row.threadId) &&
+        (nodes[row.threadId]?.status !== "idle" ||
+          row.element.contains(root.activeElement) ||
+          row.element.matches(
+            '[aria-busy="true"],[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"]',
+          ) ||
+          !!row.element.querySelector('[aria-busy="true"],[role="progressbar"]'));
+      return !row.renderable ||
+        keepNative ||
         (plan.kind === "hidden" && broken.has(`${row.list}\u0000${plan.rootId}`))
         ? { row, plan: PLAIN }
         : { row, plan };
@@ -1030,12 +986,7 @@ export function activate(
     subtree: true,
   });
 
-  const stopUnreadWatches = (): void => {
-    stopWatch(currentWatch);
-    if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
-    currentWatch = null;
-    reportingWatch = null;
-  };
+  const stopUnreadWatches=localUnread.clear;
 
   const showPathColor = (color: PathColor): void => {
     if (disposed || api.signal.aborted || color === pathColor) return;
@@ -1122,7 +1073,14 @@ export function activate(
     cancelSidebarThreadTreeMotion();
   });
 
+  const onFocusChange=(event:Event)=>{
+    if (remoteWatches.size && event.target instanceof view.Element &&
+        event.target.closest("[data-app-action-sidebar-thread-row]")) scheduleApply();
+  };
+  root.addEventListener("focusin",onFocusChange); root.addEventListener("focusout",onFocusChange);
+  api.track(()=>{root.removeEventListener("focusin",onFocusChange);root.removeEventListener("focusout",onFocusChange);});
   mountSidebarThreadTreePathColors(api, root);
+  api.harnesses.onChange?.((host)=>{ if(host==="local" || remoteWatches.has(host)) scheduleApply(); });
   watchSettings();
   if (!disposed && !api.signal.aborted) {
     stopThreadLinks = subscribeThreadLinks(root, (next) => {

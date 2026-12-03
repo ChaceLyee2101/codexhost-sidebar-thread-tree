@@ -56,6 +56,8 @@ It shares the sidebar badge slot with Sidebar Delegation Badges, so only one of 
 
 Use compatible CodexHost builds on both Desktop and the SSH server so the listener includes delegations from its shared Host. On Desktop hosts that expose `threads.watchHostTree`, visible SSH rows subscribe to their own host. The original parent row folds existing and newly delegated children as updates arrive. Running and waiting children keep their native rows. Disconnecting clears the previous projection, and reconnecting supplies a fresh tree. No manual ID list is required.
 
+Each list folds only beneath a real root row in that list. A missing intermediate row can still contribute grandchildren, unread marks, and waiting tasks. A running or focused native child remains accessible in its original list.
+
 Older hosts retain their local tree. SSH children open on their own connected host, including when Desktop has not mounted the native child row.
 
 ![Original SSH parent and child in an isolated Desktop fixture](assets/ssh-history.png)
