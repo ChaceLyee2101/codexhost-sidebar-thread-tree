@@ -1,5 +1,16 @@
 (() => {
   // src/ssh-history.ts
+  function liveHistory(hostId, tree) {
+    const nodes = tree.nodes;
+    const parents = /* @__PURE__ */ new Map(), titles = /* @__PURE__ */ new Map();
+    for (const [child, parent] of Object.entries(tree.parents)) {
+      const node = nodes[child], owner = nodes[parent];
+      if (!node || !owner || node.archived || owner.archived) continue;
+      parents.set(child, parent);
+      if (node.title) titles.set(child, node.title);
+    }
+    return { hostId, parents, titles, nodes };
+  }
   var rawId = (id) => id?.replace(/^local:/u, "") ?? "";
   var uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
   var prefix = "sidebar-ssh-history:";
@@ -2381,7 +2392,42 @@
     const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
     let disposed = false;
     let history = null;
-    let historyIds = /* @__PURE__ */ new Map();
+    const historyIds = /* @__PURE__ */ new Map();
+    const remoteWatches = /* @__PURE__ */ new Map();
+    function reconcileRemoteRows(rows) {
+      const watch = api.threads.watchHostTree;
+      if (!watch) return;
+      const hosts = new Set(
+        rows.flatMap(
+          (row) => row.hostId?.startsWith("remote-ssh") && row.isConnected() ? [row.hostId] : []
+        )
+      );
+      for (const [host, entry] of remoteWatches)
+        if (!hosts.has(host)) {
+          remoteWatches.delete(host);
+          entry.stop();
+        }
+      for (const host of hosts) {
+        if (remoteWatches.has(host)) continue;
+        const entry = { stop: () => {
+        }, tree: null };
+        remoteWatches.set(host, entry);
+        try {
+          entry.stop = watch(host, (value) => {
+            if (disposed || api.signal.aborted || remoteWatches.get(host) !== entry) return;
+            entry.tree = value ? liveHistory(host, value) : null;
+            apply();
+          });
+        } catch {
+          remoteWatches.delete(host);
+        }
+      }
+    }
+    const releaseRemoteWatches = () => {
+      const entries = [...remoteWatches.values()];
+      remoteWatches.clear();
+      for (const entry of entries) entry.stop();
+    };
     let observedRows = [];
     let snapshot;
     const externalLinks = /* @__PURE__ */ new Map();
@@ -2393,6 +2439,7 @@
     const revealed = /* @__PURE__ */ new Set();
     const isExpanded2 = (threadId) => remembered.has(threadId) || revealed.has(threadId);
     let expandedForThreadId = null;
+    let displayedParents = {};
     let laidOut = /* @__PURE__ */ new Map();
     let applyScheduled = false;
     let rafId;
@@ -2488,8 +2535,8 @@
     const toggle = (threadId, source, wholeTree2 = false) => {
       if (disposed || api.signal.aborted) return;
       const changed = [threadId];
-      if (wholeTree2 && snapshot) {
-        const shown = { parents: snapshot.parents, threads: laidOut };
+      if (wholeTree2) {
+        const shown = { parents: displayedParents, threads: laidOut };
         changed.push(...sidebarThreadTreeBranchesBelow(shown, threadId));
       }
       const item = source.closest('[role="listitem"]');
@@ -2515,9 +2562,9 @@
     let nativeRows = /* @__PURE__ */ new Map();
     const nativeRow = (threadId) => {
       if (isHistoryKey(threadId)) {
-        const id = historyIds.get(threadId);
-        const host = history?.hostId;
-        if (!host || !id || threadId !== historyKey(host, id)) return null;
+        const ref = historyIds.get(threadId);
+        if (!ref) return null;
+        const { host, id } = ref;
         const matches = observedRows.filter(
           (row) => matchesHistoryRow(row, host, id)
         );
@@ -2632,13 +2679,16 @@
     };
     const apply = () => {
       cancelScheduledApply();
-      if (disposed || api.signal.aborted || !snapshot) return;
-      let parents = snapshot.parents;
-      const nodes = snapshot.nodes;
+      if (disposed || api.signal.aborted) return;
+      let parents = snapshot?.parents ?? {};
+      const nodes = { ...snapshot?.nodes };
+      const remoteTitles = /* @__PURE__ */ new Map();
       const { mounted, sharedItems } = localMountedRows();
-      if (history) {
+      const sources = api.threads.watchHostTree ? [...remoteWatches.values()].flatMap((entry) => entry.tree ? [entry.tree] : []) : history ? [history] : [];
+      historyIds.clear();
+      for (const history2 of sources) {
         const remote = projectHistory(
-          history,
+          history2,
           observedRows,
           (row) => {
             const item = row.element.closest('[role="listitem"]');
@@ -2648,8 +2698,14 @@
         );
         mounted.push(...remote.mounted);
         parents = { ...parents, ...remote.parents };
-        historyIds = remote.rawIds;
-      } else historyIds.clear();
+        for (const [key, id] of remote.rawIds) {
+          historyIds.set(key, { host: history2.hostId, id });
+          const node = history2.nodes?.[id];
+          if (node) nodes[key] = node;
+          const title = history2.titles.get(id);
+          if (title) remoteTitles.set(key, title);
+        }
+      }
       const rows = byThread(mounted);
       nativeRows = rows;
       const sampledIcons = collectSampledIcons(observedRows);
@@ -2698,6 +2754,7 @@
         });
       }
       for (const id of historyIds.keys()) {
+        if (threads.has(id)) continue;
         threads.set(id, {
           status: "unknown",
           archived: false,
@@ -2706,6 +2763,7 @@
           unread: false
         });
       }
+      displayedParents = parents;
       laidOut = threads;
       const way = new Set(
         current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current)
@@ -2744,7 +2802,7 @@
         const harness = harnessInfo(harnessId);
         const describedTitle = node ? node.title?.trim() || void 0 : fallback?.title?.trim() || void 0;
         return {
-          title: nativeTitle(threadId) ?? describedTitle ?? history?.titles.get(historyIds.get(threadId) ?? "") ?? harness.name,
+          title: nativeTitle(threadId) ?? describedTitle ?? remoteTitles.get(threadId) ?? harness.name,
           agent: harnessId,
           harness,
           current: threadId === current,
@@ -2797,7 +2855,8 @@
       const labels = sidebarThreadTreeLabels(locale);
       const resolved = planned.map((row) => {
         const plan = plans.get(row.key) ?? PLAIN;
-        return !row.renderable || plan.kind === "hidden" && broken.has(`${row.list}\0${plan.rootId}`) ? { row, plan: PLAIN } : { row, plan };
+        const keepNative = plan.kind === "hidden" && isHistoryKey(row.threadId) && nodes[row.threadId] !== void 0 && nodes[row.threadId]?.status !== "idle";
+        return !row.renderable || keepNative || plan.kind === "hidden" && broken.has(`${row.list}\0${plan.rootId}`) ? { row, plan: PLAIN } : { row, plan };
       });
       measureSidebarThreadTreeRows(
         api.id,
@@ -2826,7 +2885,7 @@
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
       lastTouchedRows = touched;
-      if (history) {
+      if (historyIds.size) {
         for (const row of root.querySelectorAll(
           "[data-codexhost-sidebar-tree-node]"
         )) {
@@ -2947,9 +3006,11 @@
       }
       stopThreadLinks = null;
     };
+    api.track(releaseRemoteWatches);
     const cleanup = () => {
       if (disposed) return;
       disposed = true;
+      releaseRemoteWatches();
       cancelScheduledApply();
       stopUnreadWatches();
       stopSettingsWatch();
@@ -2982,6 +3043,7 @@
     }
     api.sidebar.observeRows((current) => {
       observedRows = current;
+      reconcileRemoteRows(current);
       apply();
     });
     api.threads.watchTree((current) => {

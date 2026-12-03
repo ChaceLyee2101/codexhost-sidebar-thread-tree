@@ -54,7 +54,9 @@ It shares the sidebar badge slot with Sidebar Delegation Badges, so only one of 
 
 ### Historical SSH delegations on Desktop
 
-In the extension settings, paste a snapshot into **Historical SSH delegations (JSON)**. Use the connected host’s exact `hostId` and confirmed child-to-parent UUIDs. Include only historical children you want folded. A saved mapping describes ancestry and does not track whether a task has resumed. Clear the field to remove the grouping.
+Use compatible CodexHost builds on both Desktop and the SSH server so the listener includes delegations from its shared Host. On Desktop hosts that expose `threads.watchHostTree`, visible SSH rows subscribe to their own host. The original parent row folds existing and newly delegated children as updates arrive. Running and waiting children keep their native rows. Disconnecting clears the previous projection, and reconnecting supplies a fresh tree. No manual ID list is required.
+
+On older hosts, a manual snapshot is available. In the extension settings, paste a snapshot into **Historical SSH delegations (JSON)**. Use the connected host’s exact `hostId` and confirmed child-to-parent UUIDs. Include only historical children you want folded. A saved mapping describes ancestry and does not track whether a task has resumed. Clear the field to remove the grouping.
 
 ```json
 {

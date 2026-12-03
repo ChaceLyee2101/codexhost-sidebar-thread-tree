@@ -43,6 +43,64 @@ import {
 } from "../src/sidebar-tree.js";
 import { normalized, usePseudoPaint } from "./pseudo-paint.js";
 
+it("updates real SSH parent rows when remote delegations arrive, finish, disappear or reconnect", () => {
+  const hostId = "remote-ssh-discovered:example";
+  const parent = "00000000-0000-4000-8000-000000000001";
+  const child = "00000000-0000-4000-8000-000000000002";
+  const callbacks = new Map<string, (s: ThreadTreeSnapshot | null) => void>();
+  const stop = vi.fn();
+  const h = createHarness(
+    {},
+    {
+      watchHostTree(host, cb) {
+        callbacks.set(host, cb);
+        return stop;
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const row = (id: string, host = hostId) => {
+    const r = makeListRow(list, id, id, { hostId: host, isLocal: false });
+    r.row.element.setAttribute("data-app-action-sidebar-thread-id", "local:" + id);
+    r.row.element.setAttribute("data-app-action-sidebar-thread-host-id", host);
+    return r;
+  };
+  const p = row(parent),
+    c = row(child),
+    other = row(child, "remote-ssh-discovered:other");
+  h.setRows([c.row, p.row, other.row]);
+  const emit = must(callbacks.get(hostId));
+  const tree = (status: "running" | "idle", linked = true) =>
+    threadTreeSnapshotSchema.parse({
+      revision: 1,
+      truncated: false,
+      parents: linked ? { [child]: parent } : {},
+      nodes: {
+        [parent]: makeNode(CODEX, "idle", "Parent"),
+        [child]: makeNode(CODEX, status, "Child"),
+      },
+    });
+  const hidden = () => c.item.hasAttribute("data-cx-sidebar-thread-tree-hidden");
+  emit(tree("idle", false));
+  expect(hidden()).toBe(false);
+  emit(tree("running"));
+  expect(hidden()).toBe(false);
+  expect(p.row.element.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).not.toBeNull();
+  emit(tree("idle"));
+  expect(hidden()).toBe(true);
+  expect(other.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  emit(null);
+  expect(hidden()).toBe(false);
+  emit(tree("idle"));
+  expect(hidden()).toBe(true);
+  emit(tree("idle", false));
+  expect(hidden()).toBe(false);
+  h.setRows([]);
+  emit(tree("idle"));
+  expect(hidden()).toBe(false);
+  expect(stop).toHaveBeenCalledTimes(2);
+});
 const PI = harnessIdSchema.parse("pi");
 const CODEX = harnessIdSchema.parse("codex");
 
@@ -72,7 +130,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function createHarness(
   options: SidebarThreadTreeOptions = {},
-  host: { watchUnread?: boolean; storage?: DesktopExtensionStorageApi } = {},
+  host: { watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
 ) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
@@ -96,6 +154,7 @@ function createHarness(
       },
     },
     threads: {
+      ...(host.watchHostTree ? {watchHostTree:host.watchHostTree} : {}),
       watchTree(cb) {
         onTree = cb;
         return () => {

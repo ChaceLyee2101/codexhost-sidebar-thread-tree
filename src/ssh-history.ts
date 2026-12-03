@@ -1,11 +1,26 @@
-import type { DesktopSidebarRow } from "@codexhost/shared-contracts";
+import type { DesktopSidebarRow, ThreadTreeSnapshot,ThreadTreeNode } from "@codexhost/shared-contracts";
 
 export interface History {
   hostId: string;
   parents: Map<string, string>;
   titles: Map<string, string>;
+  nodes?: Readonly<Record<string,ThreadTreeNode>>;
 }
 
+/** The remote owner is authoritative. Rebuild on each snapshot, including removed edges. */
+export function liveHistory(hostId: string, tree: ThreadTreeSnapshot): History {
+  const nodes: Readonly<Record<string, ThreadTreeNode>> = tree.nodes;
+  const parents = new Map<string, string>(),
+    titles = new Map<string, string>();
+  for (const [child, parent] of Object.entries(tree.parents)) {
+    const node = nodes[child],
+      owner = nodes[parent];
+    if (!node || !owner || node.archived || owner.archived) continue;
+    parents.set(child, parent);
+    if (node.title) titles.set(child, node.title);
+  }
+  return { hostId, parents, titles, nodes };
+}
 const rawId = (id: string | null) => id?.replace(/^local:/u, "") ?? "";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 const prefix = "sidebar-ssh-history:";

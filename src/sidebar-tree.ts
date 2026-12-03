@@ -1,5 +1,5 @@
 import {
-  historyKey,
+  liveHistory,
   isHistoryKey,
   matchesHistoryRow,
   parseHistory,
@@ -259,7 +259,41 @@ export function activate(
 
   let disposed = false;
   let history: History | null = null;
-  let historyIds = new Map<string, string>();
+  const historyIds = new Map<string, { host: string; id: string }>();
+  const remoteWatches = new Map<string, { stop: () => void; tree: History | null }>();
+  function reconcileRemoteRows(rows: readonly DesktopSidebarRow[]) {
+    const watch = api.threads.watchHostTree;
+    if (!watch) return;
+    const hosts = new Set(
+      rows.flatMap((row) =>
+        row.hostId?.startsWith("remote-ssh") && row.isConnected() ? [row.hostId] : [],
+      ),
+    );
+    for (const [host, entry] of remoteWatches)
+      if (!hosts.has(host)) {
+        remoteWatches.delete(host);
+        entry.stop();
+      }
+    for (const host of hosts) {
+      if (remoteWatches.has(host)) continue;
+      const entry: { stop: () => void; tree: History | null } = { stop: () => {}, tree: null };
+      remoteWatches.set(host, entry);
+      try {
+        entry.stop = watch(host, (value) => {
+          if (disposed || api.signal.aborted || remoteWatches.get(host) !== entry) return;
+          entry.tree = value ? liveHistory(host, value) : null;
+          apply();
+        });
+      } catch {
+        remoteWatches.delete(host);
+      }
+    }
+  }
+  const releaseRemoteWatches = () => {
+    const entries = [...remoteWatches.values()];
+    remoteWatches.clear();
+    for (const entry of entries) entry.stop();
+  };
   let observedRows: readonly DesktopSidebarRow[] = [];
   let snapshot: ThreadTreeSnapshot | undefined;
   /** External Thread link snapshots from page events, keyed by provider ID. */
@@ -284,6 +318,7 @@ export function activate(
   /** The open Thread whose ancestors were already expanded for it. */
   let expandedForThreadId: string | null = null;
   /** The Threads of the latest pass, as the tree was laid out from them. */
+  let displayedParents: Readonly<Record<string,string>> = {};
   let laidOut: ReadonlyMap<string, SidebarThreadTreeThread> = new Map();
   let applyScheduled = false;
   let rafId: number | undefined;
@@ -407,8 +442,8 @@ export function activate(
     // The whole tree is the one the user sees: every Thread below with Threads of its own
     // follows `threadId`, so collapsing it all and expanding it again shows one level.
     const changed = [threadId];
-    if (wholeTree && snapshot) {
-      const shown = { parents: snapshot.parents, threads: laidOut };
+    if (wholeTree) {
+      const shown = { parents: displayedParents, threads: laidOut };
       changed.push(...sidebarThreadTreeBranchesBelow(shown, threadId));
     }
     const item = source.closest<HTMLElement>('[role="listitem"]');
@@ -441,9 +476,9 @@ export function activate(
   let nativeRows = new Map<string, HTMLElement[]>();
   const nativeRow = (threadId: string): HTMLElement | null => {
     if (isHistoryKey(threadId)) {
-      const id = historyIds.get(threadId);
-      const host = history?.hostId;
-      if (!host || !id || threadId !== historyKey(host, id)) return null;
+      const ref = historyIds.get(threadId);
+      if (!ref) return null;
+      const {host,id}=ref;
       const matches = observedRows.filter((row) =>
         matchesHistoryRow(row, host, id),
       );
@@ -586,12 +621,19 @@ export function activate(
 
   const apply = (): void => {
     cancelScheduledApply();
-    if (disposed || api.signal.aborted || !snapshot) return;
+    if (disposed || api.signal.aborted) return;
 
-    let parents: Readonly<Record<string, string>> = snapshot.parents;
-    const nodes: Readonly<Record<string, ThreadTreeNode>> = snapshot.nodes;
+    let parents: Readonly<Record<string, string>> = snapshot?.parents ?? {};
+    const nodes: Record<string, ThreadTreeNode> = { ...snapshot?.nodes };
+    const remoteTitles = new Map<string,string>();
     const { mounted, sharedItems } = localMountedRows();
-    if (history) {
+    const sources = api.threads.watchHostTree
+      ? [...remoteWatches.values()].flatMap((entry) => (entry.tree ? [entry.tree] : []))
+      : history
+        ? [history]
+        : [];
+    historyIds.clear();
+    for (const history of sources) {
       const remote = projectHistory(
         history,
         observedRows,
@@ -609,8 +651,14 @@ export function activate(
       );
       mounted.push(...remote.mounted);
       parents = { ...parents, ...remote.parents };
-      historyIds = remote.rawIds;
-    } else historyIds.clear();
+      for (const [key, id] of remote.rawIds) {
+        historyIds.set(key, { host: history.hostId, id });
+        const node = history.nodes?.[id];
+        if (node) nodes[key] = node;
+        const title = history.titles.get(id);
+        if (title) remoteTitles.set(key, title);
+      }
+    }
     const rows = byThread(mounted);
     nativeRows = rows;
     const sampledIcons = collectSampledIcons(observedRows);
@@ -676,6 +724,7 @@ export function activate(
       });
     }
     for (const id of historyIds.keys()) {
+      if (threads.has(id)) continue;
       threads.set(id, {
         status: "unknown",
         archived: false,
@@ -684,6 +733,7 @@ export function activate(
         unread: false,
       });
     }
+    displayedParents = parents;
     laidOut = threads;
     // The open Thread's tree is drawn in the path color, at full strength along this way.
     const way = new Set(
@@ -737,7 +787,7 @@ export function activate(
         ? node.title?.trim() || undefined
         : fallback?.title?.trim() || undefined;
       return {
-        title: nativeTitle(threadId) ?? describedTitle ?? history?.titles.get(historyIds.get(threadId) ?? "") ?? harness.name,
+        title: nativeTitle(threadId) ?? describedTitle ?? remoteTitles.get(threadId) ?? harness.name,
         agent: harnessId,
         harness,
         current: threadId === current,
@@ -803,7 +853,10 @@ export function activate(
 
     const resolved = planned.map((row) => {
       const plan = plans.get(row.key) ?? PLAIN;
-      return !row.renderable ||
+      // Keep the native monitoring row available until the remote owner confirms idle.
+      const keepNative = plan.kind === "hidden" && isHistoryKey(row.threadId) &&
+        nodes[row.threadId] !== undefined && nodes[row.threadId]?.status !== "idle";
+      return !row.renderable || keepNative ||
         (plan.kind === "hidden" && broken.has(`${row.list}\u0000${plan.rootId}`))
         ? { row, plan: PLAIN }
         : { row, plan };
@@ -840,7 +893,7 @@ export function activate(
       setSidebarThreadTreeRowHidden(api, previous, false);
     }
     lastTouchedRows = touched;
-    if (history) {
+    if (historyIds.size) {
       for (const row of root.querySelectorAll<HTMLElement>(
         "[data-codexhost-sidebar-tree-node]",
       )) {
@@ -990,9 +1043,11 @@ export function activate(
     stopThreadLinks = null;
   };
 
+  api.track(releaseRemoteWatches);
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
+    releaseRemoteWatches();
     cancelScheduledApply();
     stopUnreadWatches();
     stopSettingsWatch();
@@ -1028,6 +1083,7 @@ export function activate(
 
   api.sidebar.observeRows((current) => {
     observedRows = current;
+    reconcileRemoteRows(current);
     apply();
   });
   api.threads.watchTree((current) => {
