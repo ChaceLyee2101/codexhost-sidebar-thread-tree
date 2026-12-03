@@ -43,6 +43,43 @@ import {
 } from "../src/sidebar-tree.js";
 import { normalized, usePseudoPaint } from "./pseudo-paint.js";
 
+it("does not repeat a visible project tree on a recent child's native row", () => {
+  const h = createHarness();
+  const project = document.createElement("div"),
+    recent = document.createElement("div");
+  project.setAttribute("data-app-action-sidebar-project-list-id", "example-project");
+  recent.setAttribute("data-sidebar-project-container-id", "chats");
+  recent.setAttribute("data-app-action-sidebar-section", "");
+  recent.setAttribute("data-app-action-sidebar-section-heading", "Recents");
+  document.body.append(project, recent);
+  const parent = makeListRow(project, "p", "Parent"),
+    child = makeListRow(recent, "c", "Child");
+  h.setRows([child.row, parent.row]);
+  const show = (status: "idle" | "running") =>
+    h.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, status, "Child") },
+    });
+  show("idle");
+  expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  must(
+    parent.item.querySelector<HTMLButtonElement>("[data-codexhost-sidebar-tree-toggle]"),
+  ).click();
+  expect(parent.item.querySelector(".cxh-tree-children")?.textContent).toContain("Child");
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  show("running");
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  show("idle");
+  h.setRows([child.row]);
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+  h.dispose();
+  expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+});
+
 it("updates real SSH parent rows when remote delegations arrive, finish, disappear or reconnect", () => {
   const hostId = "remote-ssh-discovered:example";
   const parent = "00000000-0000-4000-8000-000000000001";
