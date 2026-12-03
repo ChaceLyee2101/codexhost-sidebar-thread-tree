@@ -894,3 +894,7 @@ button.cxh-tree-identity {
     transform: none;
   }
 }
+
+/* Historical labels have no local fallback actions while their SSH row is unmounted. */
+.cxh-tree-row[aria-disabled="true"] { cursor: default; }
+.cxh-tree-row[aria-disabled="true"] > .cxh-tree-actions { display: none; }

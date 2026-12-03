@@ -1,4 +1,85 @@
 (() => {
+  // src/ssh-history.ts
+  var rawId = (id) => id?.replace(/^local:/u, "") ?? "";
+  var uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+  var prefix = "sidebar-ssh-history:";
+  var historyKey = (host, id) => prefix + JSON.stringify([host, id]);
+  var isHistoryKey = (id) => id.startsWith(prefix);
+  function parseHistory(value) {
+    if (typeof value !== "string" || value.length > 64e3) return null;
+    try {
+      const input = JSON.parse(value);
+      if (!input || typeof input.hostId !== "string" || !/^remote-ssh(?:-[a-z0-9-]+)?:[^\s]{1,256}$/u.test(input.hostId) || !input.parents || typeof input.parents !== "object" || Array.isArray(input.parents))
+        return null;
+      const parents = /* @__PURE__ */ new Map();
+      for (const [child, parent] of Object.entries(input.parents)) {
+        if (!uuid.test(child) || typeof parent !== "string" || !uuid.test(parent) || child === parent)
+          return null;
+        parents.set(child, parent);
+      }
+      const titles = /* @__PURE__ */ new Map();
+      if (input.titles !== void 0) {
+        if (!input.titles || typeof input.titles !== "object" || Array.isArray(input.titles))
+          return null;
+        for (const [id, title] of Object.entries(input.titles)) {
+          if (!parents.has(id) || typeof title !== "string" || !title.trim() || title.length > 256)
+            return null;
+          titles.set(id, title);
+        }
+      }
+      return { hostId: input.hostId, parents, titles };
+    } catch {
+      return null;
+    }
+  }
+  function matchesHistoryRow(row, host, id) {
+    const el = row.element;
+    return row.isConnected() && !row.isLocal && row.hostId === host && rawId(row.threadId) === id && el.getAttribute("data-app-action-sidebar-thread-host-id") === host && rawId(el.getAttribute("data-app-action-sidebar-thread-id")) === id;
+  }
+  function projectHistory(history, observed, usable, open) {
+    const key = (id) => historyKey(history.hostId, id);
+    const candidates = /* @__PURE__ */ new Map();
+    for (const row of observed) {
+      const id = rawId(row.threadId);
+      if (matchesHistoryRow(row, history.hostId, id))
+        candidates.set(id, candidates.has(id) ? null : row);
+    }
+    const rows = /* @__PURE__ */ new Map();
+    const parents = {};
+    const rawIds = /* @__PURE__ */ new Map();
+    for (const [child, parent] of history.parents) {
+      const c = candidates.get(child), p = candidates.get(parent);
+      if (!p || !usable(p) || c === null || open.has(child) || open.has("local:" + child))
+        continue;
+      if (!c) {
+        if (history.titles.has(child)) {
+          parents[key(child)] = key(parent);
+          rows.set(key(parent), p);
+          rawIds.set(key(parent), parent);
+          rawIds.set(key(child), child);
+        }
+        continue;
+      }
+      if (!usable(c)) continue;
+      const container = (r) => r.element.closest('[role="listitem"]')?.parentElement;
+      if (!container(c) || container(c) !== container(p)) continue;
+      if (c.element.matches(
+        '[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-pinned="true"]'
+      ) || c.element.contains(c.element.ownerDocument.activeElement) || c.element.matches('[aria-busy="true"]') || c.element.querySelector('[aria-busy="true"],[role="progressbar"]'))
+        continue;
+      parents[key(child)] = key(parent);
+      for (const [id, row] of [
+        [parent, p],
+        [child, c]
+      ]) {
+        rows.set(key(id), row);
+        rawIds.set(key(id), id);
+      }
+    }
+    const mounted = [...rows].sort(([a], [b]) => Number(a in parents) - Number(b in parents)).map(([threadId, row]) => ({ threadId, element: row.element }));
+    return { parents, mounted, rawIds };
+  }
+
   // src/thread-links.ts
   var THREAD_LINKS_EVENT = "codexhost:thread-links";
   var THREAD_LINKS_REQUEST_EVENT = "codexhost:thread-links:request";
@@ -2299,6 +2380,8 @@
     })();
     const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
     let disposed = false;
+    let history = null;
+    let historyIds = /* @__PURE__ */ new Map();
     let observedRows = [];
     let snapshot;
     const externalLinks = /* @__PURE__ */ new Map();
@@ -2366,6 +2449,10 @@
       return id;
     };
     const navigate = (threadId) => {
+      if (isHistoryKey(threadId)) {
+        nativeRow(threadId)?.click();
+        return;
+      }
       void api.navigate.openThread(threadId).catch((error) => {
         if (!api.signal.aborted) console.warn("codexhost could not open the delegated Thread", error);
       });
@@ -2426,7 +2513,18 @@
       }
     };
     let nativeRows = /* @__PURE__ */ new Map();
-    const nativeRow = (threadId) => nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null;
+    const nativeRow = (threadId) => {
+      if (isHistoryKey(threadId)) {
+        const id = historyIds.get(threadId);
+        const host = history?.hostId;
+        if (!host || !id || threadId !== historyKey(host, id)) return null;
+        const matches = observedRows.filter(
+          (row) => matchesHistoryRow(row, host, id)
+        );
+        return matches.length === 1 ? matches[0]?.element ?? null : null;
+      }
+      return nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null;
+    };
     const headerMenuOf = (threadId) => {
       const composers = composerThreadIds();
       if (composers.size !== 1 || !composers.has(threadId)) return null;
@@ -2440,7 +2538,7 @@
     };
     let menuRequest = 0;
     const openMenu = (threadId) => {
-      if (disposed || api.signal.aborted) return;
+      if (disposed || api.signal.aborted || isHistoryKey(threadId)) return;
       const request = menuRequest += 1;
       const current = () => !disposed && !api.signal.aborted && request === menuRequest;
       void (async () => {
@@ -2535,9 +2633,23 @@
     const apply = () => {
       cancelScheduledApply();
       if (disposed || api.signal.aborted || !snapshot) return;
-      const parents = snapshot.parents;
+      let parents = snapshot.parents;
       const nodes = snapshot.nodes;
       const { mounted, sharedItems } = localMountedRows();
+      if (history) {
+        const remote = projectHistory(
+          history,
+          observedRows,
+          (row) => {
+            const item = row.element.closest('[role="listitem"]');
+            return !!item && item !== row.element && !sharedItems.has(item) && isRowListVisible(row.element) && canRenderSidebarThreadTree(row.element);
+          },
+          composerThreadIds()
+        );
+        mounted.push(...remote.mounted);
+        parents = { ...parents, ...remote.parents };
+        historyIds = remote.rawIds;
+      } else historyIds.clear();
       const rows = byThread(mounted);
       nativeRows = rows;
       const sampledIcons = collectSampledIcons(observedRows);
@@ -2585,6 +2697,15 @@
           unread: unread.get(threadId) === true
         });
       }
+      for (const id of historyIds.keys()) {
+        threads.set(id, {
+          status: "unknown",
+          archived: false,
+          deleted: false,
+          order: 0,
+          unread: false
+        });
+      }
       laidOut = threads;
       const way = new Set(
         current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current)
@@ -2623,7 +2744,7 @@
         const harness = harnessInfo(harnessId);
         const describedTitle = node ? node.title?.trim() || void 0 : fallback?.title?.trim() || void 0;
         return {
-          title: nativeTitle(threadId) ?? describedTitle ?? harness.name,
+          title: nativeTitle(threadId) ?? describedTitle ?? history?.titles.get(historyIds.get(threadId) ?? "") ?? harness.name,
           agent: harnessId,
           harness,
           current: threadId === current,
@@ -2705,6 +2826,16 @@
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
       lastTouchedRows = touched;
+      if (history) {
+        for (const row of root.querySelectorAll(
+          "[data-codexhost-sidebar-tree-node]"
+        )) {
+          const key = row.getAttribute("data-codexhost-sidebar-tree-node") ?? "";
+          if (!isHistoryKey(key)) continue;
+          if (rows.has(key)) row.removeAttribute("aria-disabled");
+          else row.setAttribute("aria-disabled", "true");
+        }
+      }
     };
     const scheduleApply = () => {
       if (disposed || api.signal.aborted || applyScheduled) return;
@@ -2746,6 +2877,11 @@
       attributeFilter: [
         ACTIVE_ATTRIBUTE2,
         TITLE_ATTRIBUTE,
+        "data-app-action-sidebar-thread-id",
+        "data-app-action-sidebar-thread-host-id",
+        "data-app-action-sidebar-thread-selected",
+        "data-app-action-sidebar-thread-pinned",
+        "aria-busy",
         COMPOSER_THREAD_ATTRIBUTE,
         AGENT_ICON_ATTRIBUTE,
         "data-app-action-sidebar-project-collapsed",
@@ -2768,11 +2904,16 @@
     const watchSettings = () => {
       const storage2 = api.storage;
       if (typeof storage2?.get !== "function" || typeof storage2.onChange !== "function") return;
+      const applySettings = (values) => {
+        history = parseHistory(values.sshHistory);
+        showPathColor(pathColorOf(values));
+        scheduleApply();
+      };
       let saved = false;
       try {
         stopSettings = storage2.onChange((values) => {
           saved = true;
-          showPathColor(pathColorOf(values));
+          applySettings(values);
         });
       } catch (error) {
         if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
@@ -2785,7 +2926,7 @@
       }
       reading.then(
         (values) => {
-          if (!saved) showPathColor(pathColorOf(values));
+          if (!saved) applySettings(values);
         },
         (error) => {
           if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
