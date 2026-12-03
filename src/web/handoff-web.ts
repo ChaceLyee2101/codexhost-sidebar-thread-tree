@@ -4,14 +4,28 @@ import type {
   WebExtensionMount,
 } from "@codexhost/shared-contracts";
 import {
-  EMPTY_HANDOFFS,
+  EMPTY_MERGED_HANDOFFS,
+  handoffChainKey,
   handoffChains,
+  handoffCollapseLabel,
+  handoffCollapseTooltip,
+  handoffFoldLabel,
+  handoffFoldTooltip,
+  handoffPillDots,
   handoffRail,
-  handoffsOfTree,
+  isHandoffChainFoldable,
+  mergeHandoffs,
   sameHandoffs,
-  type HandoffSnapshot,
+  type HandoffDotState,
+  type HandoffFoldSummaryItem,
   type HandoffThreadInfo,
+  type MergedHandoffSnapshot,
 } from "../handoff.js";
+import {
+  applyThreadLinksSnapshot,
+  subscribeThreadLinks,
+  type ThreadLinksV1,
+} from "../thread-links.js";
 
 /**
  * Context handoffs in codexhost Web's sidebar.
@@ -50,12 +64,15 @@ const SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
 const MIRROR_KEY_ATTRIBUTE = "data-cxh-row-key";
 const GROUP_CLASS = "cxh-handoff";
 const UNIT_CLASS = "cxh-handoff-unit";
+const FOLD_CLASS = "cxh-handoff-fold";
+const FOLD_ATTRIBUTE = "data-cxh-handoff-fold";
 const RAIL_ATTRIBUTE = "data-handoff";
 /** On a drawn row: the Thread tree says its Thread is running or waiting for the user. */
 const DRAWN_STATE_ATTRIBUTE = "data-cxh-thread-status";
 const ROW_GAP_PX = 2;
 /** Web's sidebar agent icons (`SessionHarnessIcon`). */
 const ICON_PX = 14;
+const MAX_ANCESTRY = 64;
 
 type Mark = "hidden" | "anchor";
 
@@ -79,6 +96,12 @@ interface Unit {
   native: HTMLElement | null;
 }
 
+interface GroupFold {
+  chainKey: string;
+  expanded: boolean;
+  items: HandoffFoldSummaryItem[];
+}
+
 interface Group {
   key: string;
   host: HTMLElement;
@@ -87,6 +110,9 @@ interface Group {
   /** The rendered wrapper of each unit, by its Thread. */
   wrappers: Map<string, HTMLElement>;
   units: Unit[];
+  /** Fold pill / collapse wrapper for chains with more than 2 middle Threads. */
+  foldWrapper: HTMLElement | null;
+  fold: GroupFold | null;
 }
 
 interface Mirror {
@@ -175,17 +201,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The Threads of `handoffs` that the tree says are running or waiting, in a fixed order. */
-function busyThreads(tree: ThreadTreeSnapshot, handoffs: HandoffSnapshot): Map<string, BusyState> {
+/** The Threads of `handoffs` that are running or waiting, in a fixed order. */
+function busyThreads(handoffs: MergedHandoffSnapshot): Map<string, BusyState> {
   const busy = new Map<string, BusyState>();
-  const nodes: unknown = tree.nodes;
-  if (!isRecord(nodes)) return busy;
-  for (const threadId of Object.keys(handoffs.threads)) {
-    const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
-    const status = isRecord(node) ? node.status : undefined;
+  for (const [threadId, status] of Object.entries(handoffs.statuses)) {
     if (status === "running" || status === "waiting") busy.set(threadId, status);
   }
   return busy;
+}
+
+/** Walks host `parents` from `threadId` to its highest ancestor, safe against cycles. */
+function topAncestorOf(
+  parents: Readonly<Record<string, string>> | undefined,
+  threadId: string | null,
+): string | null {
+  if (!threadId || !parents || !isRecord(parents)) return threadId;
+  const seen = new Set<string>([threadId]);
+  let current = threadId;
+  for (let steps = 0; steps < MAX_ANCESTRY; steps += 1) {
+    if (!Object.hasOwn(parents, current)) break;
+    const parent = parents[current];
+    if (typeof parent !== "string" || !parent.trim() || seen.has(parent)) break;
+    seen.add(parent);
+    current = parent;
+  }
+  return current;
 }
 
 function setAttribute(element: Element, name: string, value: string | null): void {
@@ -249,12 +289,20 @@ export function activateWebHandoffs(
     }
   };
 
-  /** The handoffs of the latest Thread tree. */
-  let handoffs: HandoffSnapshot = EMPTY_HANDOFFS;
-  /** Their Threads the latest Thread tree says are running or waiting for the user. */
+  /** Latest Thread tree from codexhost. */
+  let latestTree: ThreadTreeSnapshot | undefined;
+  /** Latest validated external link snapshots from page events, keyed by provider ID. */
+  const externalLinks = new Map<string, ThreadLinksV1>();
+  /** Merged handoffs of the latest Thread tree and external links. */
+  let handoffs: MergedHandoffSnapshot = EMPTY_MERGED_HANDOFFS;
+  /** Their Threads that are running or waiting for the user. */
   let busy = new Map<string, BusyState>();
   /** The Thread open in Web's main view, when codexhost tells. */
   let activeThreadId: string | null = null;
+  /** Handoff chains whose middle Threads are expanded, kept in memory only. */
+  const expandedChains = new Set<string>();
+  /** The open Thread that auto-expanded each foldable chain, so manual collapse sticks. */
+  const autoExpandedChains = new Map<string, string>();
 
   const openThread = (threadId: string): void => {
     void api.navigate?.openThread(threadId).catch((error: unknown) => {
@@ -381,12 +429,14 @@ export function activateWebHandoffs(
     for (const element of row.querySelectorAll(LEADING_SLOT_SELECTOR)) element.replaceChildren();
     const icon = row.querySelector(ICON_SELECTOR);
     const sample = sampledIcon(info.agent);
+    const agent = info.agent ?? "codex";
+    let describedHarness: { name: string; icon?: string } | undefined;
+    const describeAgent = () => (describedHarness ??= api.harnesses?.describe(agent));
     if (icon) {
       if (sample) icon.replaceWith(sample.cloneNode(true));
       else {
         // The icon Web serves for the agent (`/harness-icons/<id>`), without its framing.
-        const agent = info.agent ?? "codex";
-        const described = api.harnesses?.describe(agent);
+        const described = describeAgent();
         const name = described?.name ?? agent;
         icon.setAttribute("data-harness-id", agent);
         icon.setAttribute("aria-label", name);
@@ -404,7 +454,11 @@ export function activateWebHandoffs(
     }
     const title = row.querySelector<HTMLElement>(TITLE_SELECTOR);
     const titleText = title?.firstElementChild ?? title;
-    if (titleText) titleText.textContent = info.title ?? "";
+    if (titleText) {
+      const fallbackTitle =
+        info.title ?? describeAgent()?.name ?? (agent === "codex" ? "Codex" : agent);
+      titleText.textContent = fallbackTitle;
+    }
     // The trailing cell: the time first, then Web's row buttons, which act on Web's own row.
     const trailing = title?.nextElementSibling;
     const time = trailing?.firstElementChild;
@@ -451,6 +505,21 @@ export function activateWebHandoffs(
     );
   };
 
+  const toggleHandoff = (chainKey: string, container: HTMLElement): void => {
+    if (disposed || api.signal.aborted) return;
+    const focused =
+      root.activeElement !== null &&
+      container.contains(root.activeElement) &&
+      closestElement(root.activeElement, `[${FOLD_ATTRIBUTE}]`) !== null;
+    if (expandedChains.has(chainKey)) expandedChains.delete(chainKey);
+    else expandedChains.add(chainKey);
+    apply();
+    if (focused) {
+      const button = container.querySelector<HTMLElement>(`[${FOLD_ATTRIBUTE}]`);
+      button?.focus({ preventScroll: true });
+    }
+  };
+
   const wire = (container: HTMLElement): void => {
     const signal = api.signal;
     for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"]) {
@@ -459,6 +528,14 @@ export function activateWebHandoffs(
     container.addEventListener(
       "click",
       (event) => {
+        const fold = closestElement(event.target, `[${FOLD_ATTRIBUTE}]`);
+        if (fold && container.contains(fold)) {
+          event.preventDefault();
+          event.stopPropagation();
+          const chainKey = fold.getAttribute(FOLD_ATTRIBUTE);
+          if (chainKey) toggleHandoff(chainKey, container);
+          return;
+        }
         const wrapper = closestElement(event.target, `.${UNIT_CLASS}`);
         const group = groupOf(container);
         const unit = wrapper && group ? unitOf(group, wrapper) : undefined;
@@ -479,6 +556,20 @@ export function activateWebHandoffs(
         }
         const native = counterpart(wrapper, unit.native, target);
         if (native instanceof view.HTMLElement) native.click();
+      },
+      { signal },
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const fold = closestElement(event.target, `[${FOLD_ATTRIBUTE}]`);
+        if (!fold || !container.contains(fold)) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (event.repeat) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const chainKey = fold.getAttribute(FOLD_ATTRIBUTE);
+        if (chainKey) toggleHandoff(chainKey, container);
       },
       { signal },
     );
@@ -544,6 +635,7 @@ export function activateWebHandoffs(
     const px = (value: number) => `${String(Math.round(value * 2) / 2)}px`;
     set(container, "--cxh-rail-x", `${String(rail.x)}px`);
     set(container, "--cxh-rail-w", `${String(rail.width)}px`);
+    set(container, "--cxh-icon-left", px(Math.max(0, iconLeft)));
     set(container, "--cxh-icon-cy", px(iconCenter - rowTop));
     if (group.mode === "root") set(container, "--cxh-rail-head", px(Math.max(0, box.y - iconCenter)));
     // Every Thread's segments end at its own icon: Web sets the icon of a collapsed parent higher
@@ -566,6 +658,75 @@ export function activateWebHandoffs(
     let id = listIds.get(list);
     if (id === undefined) listIds.set(list, (id = String((nextListId += 1))));
     return id;
+  };
+
+  const renderFold = (group: Group): HTMLElement | null => {
+    const fold = group.fold;
+    if (!fold) {
+      group.foldWrapper = null;
+      return null;
+    }
+    const chinese = chineseLocale();
+    const signature = JSON.stringify([fold.chainKey, fold.expanded, chinese, fold.items]);
+    let wrapper = group.foldWrapper;
+    if (!wrapper) {
+      wrapper = root.createElement("div");
+      wrapper.className = FOLD_CLASS;
+      const button = root.createElement("button");
+      button.type = "button";
+      button.className = "cxh-handoff-pill";
+      wrapper.append(button);
+      group.foldWrapper = wrapper;
+    }
+    if (wrapper.dataset.signature !== signature) {
+      wrapper.setAttribute("data-expanded", String(fold.expanded));
+      const button = wrapper.firstElementChild as HTMLButtonElement;
+      button.setAttribute(FOLD_ATTRIBUTE, fold.chainKey);
+      button.setAttribute("aria-expanded", String(fold.expanded));
+      if (fold.expanded) {
+        button.title = handoffCollapseTooltip(fold.items.length, chinese);
+        const label = root.createElement("span");
+        label.className = "cxh-handoff-pill-label";
+        label.textContent = handoffCollapseLabel(chinese);
+        const arrow = root.createElement("span");
+        arrow.className = "cxh-handoff-pill-chevron";
+        arrow.setAttribute("aria-hidden", "true");
+        button.replaceChildren(label, arrow);
+      } else {
+        button.title = handoffFoldTooltip(fold.items);
+        const { dots, overflow } = handoffPillDots(fold.items.map((item) => item.dot));
+        const dotsEl = root.createElement("span");
+        dotsEl.className = "cxh-handoff-dots";
+        dotsEl.setAttribute("aria-hidden", "true");
+        let runningIndex = 0;
+        for (const state of dots) {
+          const dot = root.createElement("span");
+          dot.className = "cxh-handoff-dot";
+          dot.setAttribute("data-dot-state", state);
+          if (state === "running") {
+            dot.style.setProperty("--cxh-dot-i", String(runningIndex));
+            runningIndex += 1;
+          }
+          dotsEl.append(dot);
+        }
+        if (overflow > 0) {
+          const more = root.createElement("span");
+          more.className = "cxh-handoff-dots-more";
+          more.setAttribute("data-overflow", String(overflow));
+          more.textContent = `+${String(overflow)}`;
+          dotsEl.append(more);
+        }
+        const label = root.createElement("span");
+        label.className = "cxh-handoff-pill-label";
+        label.textContent = handoffFoldLabel(fold.items.length, chinese);
+        const arrow = root.createElement("span");
+        arrow.className = "cxh-handoff-pill-chevron";
+        arrow.setAttribute("aria-hidden", "true");
+        button.replaceChildren(dotsEl, label, arrow);
+      }
+      wrapper.dataset.signature = signature;
+    }
+    return wrapper;
   };
 
   const renderUnits = (
@@ -619,15 +780,51 @@ export function activateWebHandoffs(
       next.set(unit.threadId, wrapper);
     });
     group.wrappers = next;
+    const foldEl = renderFold(group);
+    const children: HTMLElement[] = foldEl
+      ? group.mode === "root"
+        ? [foldEl, ...wrappers]
+        : wrappers.length > 0
+          ? [wrappers[0] as HTMLElement, foldEl, ...wrappers.slice(1)]
+          : [foldEl]
+      : wrappers;
     const current = [...container.children];
     if (
-      current.length !== wrappers.length ||
-      wrappers.some((wrapper, index) => current[index] !== wrapper)
+      current.length !== children.length ||
+      children.some((child, index) => current[index] !== child)
     )
-      container.replaceChildren(...wrappers);
+      container.replaceChildren(...children);
     const gap = `${String(ROW_GAP_PX)}px`;
     if (container.style.getPropertyValue("--cxh-gap") !== gap)
       container.style.setProperty("--cxh-gap", gap);
+  };
+
+  const dotStateOf = (threadId: string, native: HTMLElement | null): HandoffDotState => {
+    const state = busy.get(threadId);
+    if (state === "running" || state === "waiting") return state;
+    if (native) {
+      if (native.querySelector('[data-session-status="warning"]')) return "waiting";
+      if (native.querySelector('[data-session-status="ongoing"]')) return "running";
+    }
+    return "idle";
+  };
+
+  const foldItemOf = (
+    threadId: string,
+    native: HTMLElement | null,
+    info: (id: string) => HandoffThreadInfo | undefined,
+  ): HandoffFoldSummaryItem => {
+    const described = info(threadId);
+    const agentId =
+      native?.querySelector(ICON_SELECTOR)?.getAttribute("data-harness-id")?.trim() ||
+      described?.agent ||
+      "codex";
+    const agent = api.harnesses?.describe(agentId)?.name ?? (agentId === "codex" ? "Codex" : agentId);
+    const title =
+      native?.querySelector<HTMLElement>(TITLE_SELECTOR)?.textContent?.trim() ||
+      described?.title?.trim() ||
+      agent;
+    return { threadId, title, agent, dot: dotStateOf(threadId, native) };
   };
 
   const apply = (): void => {
@@ -639,15 +836,18 @@ export function activateWebHandoffs(
     if (disposed || api.signal.aborted) return;
 
     const lists = nativeBranches();
-    // Threads Web shows in no list are drawn from what the Thread tree says of them.
+    // Threads Web shows in no list are drawn from what the Thread tree or link snapshot says of them.
     const info = (threadId: string): HandoffThreadInfo | undefined =>
       Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
+    const corroborated = new Set(handoffs.corroborated);
+    const activeRootId = topAncestorOf(latestTree?.parents, activeThreadId);
 
     const chains = handoffChains(handoffs.links, () => true);
     const nextMarks = new Map<Element, Mark>();
     const liveGroups = new Set<string>();
     const mirrored = new Set<HTMLElement>();
     const hosts = new Set<HTMLElement>();
+    const seenFoldKeys = new Set<string>();
 
     for (const [list, entries] of lists) {
       const position = new Map<string, number>();
@@ -663,7 +863,10 @@ export function activateWebHandoffs(
         const drawable = chain.filter((threadId) => {
           if (branchOf.has(threadId)) return true;
           const described = info(threadId);
-          return Boolean(described?.title) && described?.archived !== true;
+          return (
+            described?.archived !== true &&
+            (Boolean(described?.title) || corroborated.has(threadId))
+          );
         });
         if (drawable.length < 2) continue;
         const topmost = present.reduce((best, threadId) =>
@@ -676,10 +879,51 @@ export function activateWebHandoffs(
         const key = `${listKey(list)}\u0000${head}`;
         liveGroups.add(key);
         hosts.add(host);
-        const units: Unit[] = (mode === "root" ? drawable.slice(1) : drawable).map((threadId) => ({
-          threadId,
-          native: branchOf.get(threadId) ?? null,
-        }));
+
+        let visibleIds = drawable;
+        let fold: GroupFold | null = null;
+        if (isHandoffChainFoldable(drawable.length)) {
+          const chainKey = handoffChainKey(drawable);
+          const middle = drawable.slice(1, -1);
+          if (!seenFoldKeys.has(chainKey)) {
+            seenFoldKeys.add(chainKey);
+            const openInMiddle =
+              (activeThreadId !== null && middle.includes(activeThreadId)
+                ? activeThreadId
+                : null) ??
+              (activeRootId !== null && middle.includes(activeRootId) ? activeRootId : null) ??
+              middle.find((threadId) =>
+                Boolean(branchOf.get(threadId)?.querySelector('[aria-current="page"]')),
+              ) ??
+              null;
+            if (openInMiddle !== null) {
+              if (autoExpandedChains.get(chainKey) !== openInMiddle) {
+                autoExpandedChains.set(chainKey, openInMiddle);
+                expandedChains.add(chainKey);
+              }
+            } else {
+              autoExpandedChains.delete(chainKey);
+            }
+          }
+          const expanded = expandedChains.has(chainKey);
+          fold = {
+            chainKey,
+            expanded,
+            items: middle.map((threadId) => foldItemOf(threadId, branchOf.get(threadId) ?? null, info)),
+          };
+          if (!expanded) {
+            const first = drawable[0];
+            const last = drawable[drawable.length - 1];
+            visibleIds = first && last ? [first, last] : drawable;
+          }
+        }
+
+        const units: Unit[] = (mode === "root" ? visibleIds.slice(1) : visibleIds).map(
+          (threadId) => ({
+            threadId,
+            native: branchOf.get(threadId) ?? null,
+          }),
+        );
         for (const threadId of present) {
           const branch = branchOf.get(threadId);
           if (!branch) continue;
@@ -704,10 +948,20 @@ export function activateWebHandoffs(
           mount.container.setAttribute("role", "group");
           mount.container.setAttribute("data-mode", mode);
           wire(mount.container);
-          group = { key, host, mode, mount, wrappers: new Map(), units };
+          group = {
+            key,
+            host,
+            mode,
+            mount,
+            wrappers: new Map(),
+            units,
+            foldWrapper: null,
+            fold,
+          };
           groups.set(key, group);
         }
         group.units = units;
+        group.fold = fold;
         renderUnits(group, info, mirrored);
         // Web may add its own children after the group; the group stays last in the branch.
         if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
@@ -785,21 +1039,48 @@ export function activateWebHandoffs(
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ["data-row-key", "data-thread-branch", "aria-selected", "lang"],
+    attributeFilter: [
+      "data-row-key",
+      "data-thread-branch",
+      "data-session-status",
+      "aria-selected",
+      "aria-current",
+      "lang",
+    ],
   });
+
+  const syncHandoffs = (): void => {
+    if (disposed) return;
+    const next = mergeHandoffs(latestTree, externalLinks.values());
+    const nextBusy = busyThreads(next);
+    if (
+      sameHandoffs(
+        { links: next.links, threads: next.threads },
+        { links: handoffs.links, threads: handoffs.threads },
+      ) &&
+      JSON.stringify(next.corroborated) === JSON.stringify(handoffs.corroborated) &&
+      JSON.stringify([...nextBusy]) === JSON.stringify([...busy])
+    )
+      return;
+    handoffs = next;
+    busy = nextBusy;
+    scheduleApply();
+  };
 
   // codexhost pushes a new tree when a handoff starts a Thread, and whenever a Thread's title,
   // state or archiving changes; most of those leave the handoffs as they were.
   const stopWatching = threads.watchTree((tree) => {
     if (disposed) return;
-    const next = handoffsOfTree(tree);
-    const nextBusy = busyThreads(tree, next);
-    if (sameHandoffs(next, handoffs) && JSON.stringify([...nextBusy]) === JSON.stringify([...busy]))
-      return;
-    handoffs = next;
-    busy = nextBusy;
-    scheduleApply();
+    latestTree = tree;
+    syncHandoffs();
   });
+  const stopThreadLinks = api.signal.aborted
+    ? () => undefined
+    : subscribeThreadLinks(root, (next) => {
+        if (disposed) return;
+        if (!applyThreadLinksSnapshot(externalLinks, next)) return;
+        syncHandoffs();
+      });
   // A drawn row of the open Thread shows it open, as Web's own row of it would.
   let stopSession: (() => void) | undefined;
   const session = (api as WebExtensionApi & WebActiveSessionApi).session;
@@ -823,6 +1104,7 @@ export function activateWebHandoffs(
     if (disposed) return;
     disposed = true;
     stopWatching();
+    stopThreadLinks();
     stopSession?.();
     view.clearInterval(timer);
     if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);

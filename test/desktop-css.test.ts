@@ -31,3 +31,16 @@ describe("desktop summary CSS", () => {
     expect(css).toMatch(/\.cxh-tree-summary-jump:focus-visible\s*\{/u);
   });
 });
+
+describe("desktop handoff fold pill CSS", () => {
+  it("stays clickable inside a native pointer-events:none row and stops breathing under reduced motion", () => {
+    const css = readFileSync(new URL("../src/desktop.css", import.meta.url), "utf8");
+    const pillRule = css.match(/\.cxh-handoff-pill\s*\{([\s\S]*?)\}/u)?.[1];
+
+    expect(pillRule).toContain("all: unset;");
+    expect(pillRule).toContain("pointer-events: auto;");
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.cxh-handoff-dot\[data-dot-state="running"\][\s\S]*?animation:\s*none;/u,
+    );
+  });
+});

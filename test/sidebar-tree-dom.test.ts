@@ -20,6 +20,7 @@ import {
   SIDEBAR_TREE_ACTIONS_CLASS,
   SIDEBAR_TREE_CHILDREN_ATTRIBUTE,
   SIDEBAR_TREE_EXPAND_ATTRIBUTE,
+  SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE,
   SIDEBAR_TREE_MENU_ATTRIBUTE,
   SIDEBAR_TREE_NODE_ATTRIBUTE,
   SIDEBAR_TREE_PATH_ATTRIBUTE,
@@ -29,6 +30,11 @@ import {
   SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
 } from "../src/dom.js";
 import { PATH_COLOR_VALUES, PATH_DIM_SHARE } from "../src/path-color.js";
+import {
+  THREAD_LINKS_EVENT,
+  createEmptyThreadLinks,
+  type ThreadLinksV1,
+} from "../src/thread-links.js";
 import {
   SIDEBAR_THREAD_TREE_EXPANDED_KEY,
   activate,
@@ -1426,6 +1432,11 @@ describe("context handoffs on Desktop", () => {
     await settle();
 
     const item = must(rows[0], "newest row").item;
+    // The 5 middle Threads fold by default; expand them so every earlier row can be inspected.
+    must(
+      item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "handoff fold pill",
+    ).click();
     const rowOf = (id: string) =>
       must(item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${id}"]`), id);
     const titleOf = (id: string) => must(rowOf(id).querySelector(".cxh-tree-title"), `${id} title`);
@@ -1677,6 +1688,482 @@ describe("context handoffs on Desktop", () => {
       const ys = base.map(([, y]) => y);
       expect(tipY).toBeCloseTo((Math.min(...ys) + Math.max(...ys)) / 2, 5);
     }
+  });
+
+  it("draws external handoff links on codexhost:thread-links and clears them on an empty snapshot", async () => {
+    document.documentElement.lang = "zh-CN";
+    const harness = createHarness();
+    const list = sidebar();
+    const successor = makeListRow(list, "ext-next", "续接会话", { agentIcon: "claude-code" });
+    const origin = makeListRow(list, "ext-origin", "原始会话", { agentIcon: "codex" });
+    harness.setRows([successor.row, origin.row]);
+    // Neither endpoint is in the host Thread tree's nodes or handoffs.
+    harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
+    await settle();
+    expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+
+    const snapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [{ target: "ext-next", source: "ext-origin", createdAtMs: 500 }],
+      endpoints: {
+        "ext-next": { harnessId: "claude-code", title: "续接会话", status: "running" },
+        "ext-origin": { harnessId: "codex", title: "原始会话", status: "idle" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+
+    const group = successor.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]");
+    expect(group).not.toBeNull();
+    const drawnOrigin = group?.querySelector<HTMLElement>(
+      `[${SIDEBAR_TREE_NODE_ATTRIBUTE}="ext-origin"]`,
+    );
+    expect(drawnOrigin?.textContent).toContain("原始会话");
+    expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Invalid snapshots are ignored without disturbing the active external link.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: { ...snapshot, version: 2 } }),
+    );
+    await settle();
+    expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).not.toBeNull();
+
+    // A valid empty snapshot clears that provider's links.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("example-plugin") }),
+    );
+    await settle();
+    expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+    expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+    // After dispose, subsequent link events are ignored.
+    harness.dispose();
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+    expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+  });
+
+  it("draws links from two providers together and clears only the provider that sends an empty snapshot", async () => {
+    const harness = createHarness();
+    const list = sidebar();
+    const a2 = makeListRow(list, "a2", "Alpha Next", { agentIcon: "claude-code" });
+    const a1 = makeListRow(list, "a1", "Alpha Start", { agentIcon: "codex" });
+    const b2 = makeListRow(list, "b2", "Beta Next", { agentIcon: "claude-code" });
+    const b1 = makeListRow(list, "b1", "Beta Start", { agentIcon: "codex" });
+    harness.setRows([a2.row, a1.row, b2.row, b1.row]);
+    harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
+    await settle();
+
+    const alpha: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("alpha-plugin"),
+      links: [{ target: "a2", source: "a1", createdAtMs: 100 }],
+      endpoints: {
+        a2: { harnessId: "claude-code", title: "Alpha Next", status: "idle" },
+        a1: { harnessId: "codex", title: "Alpha Start", status: "idle" },
+      },
+    };
+    const beta: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("beta-plugin"),
+      links: [{ target: "b2", source: "b1", createdAtMs: 200 }],
+      endpoints: {
+        b2: { harnessId: "claude-code", title: "Beta Next", status: "idle" },
+        b1: { harnessId: "codex", title: "Beta Start", status: "idle" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: alpha }));
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: beta }));
+    await settle();
+
+    expect(a2.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="a1"]`)).not.toBeNull();
+    expect(b2.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="b1"]`)).not.toBeNull();
+
+    // Clearing alpha-plugin removes only alpha's link; beta's link stays drawn.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("alpha-plugin") }),
+    );
+    await settle();
+    expect(a2.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+    expect(a1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(b2.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="b1"]`)).not.toBeNull();
+    expect(b1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  });
+
+  it("keeps manifest-backed endpoints without title or native row visible, prefers host node fields, and needs a visible anchor", async () => {
+    const harness = createHarness();
+    const list = sidebar();
+    const successor = makeListRow(list, "ext-next", "Next", { agentIcon: "claude-code" });
+    harness.setRows([successor.row]);
+    // Host has a node for `host-origin` with status unknown and no title (normally treated as deleted).
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: {},
+      handoffs: {},
+      nodes: {
+        "host-origin": { harnessId: PI, status: "unknown", archived: false },
+      },
+    });
+    const snapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [
+        { target: "ext-next", source: "host-origin", createdAtMs: 200 },
+        // Unanchored pair: neither end has a visible native row.
+        { target: "ghost-next", source: "ghost-origin", createdAtMs: 300 },
+      ],
+      endpoints: {
+        "ext-next": { harnessId: "claude-code", title: "Next", status: "idle" },
+        "host-origin": { harnessId: "codex", title: "External Title", status: "running" },
+        "ghost-next": { status: "unknown" },
+        "ghost-origin": { status: "unknown" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+
+    const drawn = successor.item.querySelector<HTMLElement>(
+      `[${SIDEBAR_TREE_NODE_ATTRIBUTE}="host-origin"]`,
+    );
+    expect(drawn).not.toBeNull();
+    // Host node fields win (`pi` harness name "Pi" and status `unknown`), not the external fields.
+    expect(drawn?.querySelector(".cxh-tree-title")?.textContent).toBe("Pi");
+    expect(drawn?.querySelector('.cxh-tree-status[data-status="unknown"]')).not.toBeNull();
+    // Unanchored external link without any visible native row renders nowhere.
+    expect(document.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="ghost-next"]`)).toBeNull();
+    expect(document.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="ghost-origin"]`)).toBeNull();
+  });
+
+  it("folds middle handoffs only past 2, caps dots at 8 with overflow, supports click/keyboard toggle, auto-expands open middle, and respects reduced motion", async () => {
+    document.documentElement.lang = "zh-CN";
+    const makeChainTree = (
+      ids: readonly string[],
+      statuses: Partial<Record<string, "running" | "waiting" | "idle" | "unknown">> = {},
+      harnesses: Partial<Record<string, typeof CODEX>> = {},
+    ) => ({
+      revision: 1,
+      truncated: false,
+      parents: {},
+      handoffs: Object.fromEntries(
+        ids.slice(0, -1).map((id, index) => [
+          id,
+          { sourceThreadId: must(ids[index + 1]), createdAtMs: 1000 - index },
+        ]),
+      ),
+      nodes: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          makeNode(harnesses[id] ?? CODEX, statuses[id] ?? "idle", `Title ${id}`),
+        ]),
+      ),
+    });
+
+    // 2 middle Threads (4 total): shown in full, no fold pill.
+    const fourIds = ["t4", "t3", "t2", "t1"] as const;
+    const h4 = createHarness();
+    const list4 = sidebar();
+    const rows4 = fourIds.map((id) => makeListRow(list4, id, `Title ${id}`, { agentIcon: "codex" }));
+    h4.setRows(rows4.map(({ row }) => row));
+    h4.setTree(makeChainTree(fourIds));
+    await settle();
+    expect(rows4[0]?.item.querySelector(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)).toBeNull();
+    expect(rows4[0]?.item.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)).toHaveLength(3);
+    h4.dispose();
+    document.body.replaceChildren();
+
+    // 3 middle Threads (5 total): folded into a pill by default with running & waiting dots.
+    const fiveIds = ["top", "m1", "m2", "m3", "origin"] as const;
+    const h5 = createHarness();
+    const list5 = sidebar();
+    const rows5 = fiveIds.map((id) =>
+      makeListRow(list5, id, `Title ${id}`, { agentIcon: id === "m2" ? "pi" : "codex" }),
+    );
+    h5.setRows(rows5.map(({ row }) => row));
+    h5.setTree(
+      makeChainTree(
+        fiveIds,
+        { m1: "running", m2: "waiting", m3: "idle" },
+        { m2: PI },
+      ),
+    );
+    await settle();
+
+    const item5 = must(rows5[0], "top row").item;
+    const pill5 = must(
+      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "fold pill",
+    );
+    const foldWrap5 = must(pill5.closest<HTMLElement>(".cxh-tree-handoff-fold"), "fold wrapper");
+    expect(foldWrap5.getAttribute("data-expanded")).toBe("false");
+    expect(pill5.getAttribute("aria-expanded")).toBe("false");
+    expect(pill5.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 个会话");
+    expect(pill5.title).toBe("Title m1 · Codex\nTitle m2 · Pi\nTitle m3 · Codex");
+    const dots5 = [...pill5.querySelectorAll<HTMLElement>(".cxh-handoff-dot")];
+    expect(dots5.map((dot) => dot.getAttribute("data-dot-state"))).toEqual([
+      "running",
+      "waiting",
+      "idle",
+    ]);
+    expect(pill5.querySelector(".cxh-handoff-dots-more")).toBeNull();
+    // Only origin is rendered inside the handoff group while collapsed (top is the native row).
+    expect(
+      [...item5.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
+        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+      ),
+    ).toEqual(["origin"]);
+
+    // Click expands all middle Threads and shows "收起" with aria-expanded="true".
+    pill5.click();
+    const collapseBtn = must(
+      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "collapse button",
+    );
+    expect(collapseBtn.closest(".cxh-tree-handoff-fold")?.getAttribute("data-expanded")).toBe(
+      "true",
+    );
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(collapseBtn.title).toBe("收起 3 个会话");
+    expect(collapseBtn.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("收起");
+    expect(
+      [...item5.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
+        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+      ),
+    ).toEqual(["m1", "m2", "m3", "origin"]);
+
+    // Keyboard Enter collapses back and preserves focus; Space expands again.
+    collapseBtn.focus();
+    collapseBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    const refolded = must(
+      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "refolded pill",
+    );
+    expect(refolded.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(refolded);
+    refolded.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    const reexpanded = must(
+      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "reexpanded button",
+    );
+    expect(reexpanded.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(reexpanded);
+    // Collapse again, then open a middle Thread -> auto-expands.
+    reexpanded.click();
+    expect(
+      item5
+        .querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    const composer = document.createElement("div");
+    composer.setAttribute("data-above-composer-conversation-id", "m2");
+    document.body.append(composer);
+    await settle();
+    expect(
+      item5
+        .querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(item5.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="m2"]`)).not.toBeNull();
+    h5.dispose();
+    document.body.replaceChildren();
+
+    // More than 8 middle Threads (10 middle, 12 total) in English: 8 dots + "+2" overflow + "+10 Threads".
+    document.documentElement.lang = "en";
+    const twelveIds = Array.from({ length: 12 }, (_, index) => `n${String(index)}`);
+    const h12 = createHarness();
+    const list12 = sidebar();
+    const rows12 = twelveIds.map((id) =>
+      makeListRow(list12, id, `Title ${id}`, { agentIcon: "codex" }),
+    );
+    h12.setRows(rows12.map(({ row }) => row));
+    h12.setTree(makeChainTree(twelveIds, { n10: "running" }));
+    await settle();
+    const pill12 = must(
+      rows12[0]?.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "10-middle pill",
+    );
+    expect(pill12.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+10 Threads");
+    expect(pill12.querySelectorAll(".cxh-handoff-dot")).toHaveLength(8);
+    expect(pill12.querySelector('.cxh-handoff-dot[data-dot-state="running"]')).not.toBeNull();
+    expect(pill12.querySelector(".cxh-handoff-dots-more")?.textContent).toBe("+2");
+    h12.dispose();
+
+    // Styles: running dot uses Desktop's existing running status color + breathing animation;
+    // waiting dot uses warning amber; reduced motion stops animation; collapsed pill draws a
+    // middle handoff arrow + break while expanded "Collapse" draws only a plain vertical line.
+    const [runningDot] = cssRules(
+      (selector) => selector === '.cxh-handoff-dot[data-dot-state="running"]',
+    );
+    const [waitingDot] = cssRules(
+      (selector) => selector === '.cxh-handoff-dot[data-dot-state="waiting"]',
+    );
+    const [collapsedRail] = cssRules(
+      (selector) => selector === '.cxh-tree-handoff-fold[data-expanded="false"]::after',
+    );
+    const [expandedRail] = cssRules(
+      (selector) => selector === '.cxh-tree-handoff-fold[data-expanded="true"]::after',
+    );
+    expect(must(runningDot, "running dot rule").body).toContain(
+      "color-mix(in srgb, var(--color-text-accent, #0285ff), var(--color-text-success, #00a240))",
+    );
+    expect(runningDot?.body).not.toContain("--cxh-path-color");
+    expect(runningDot?.body).toContain("animation: cxh-handoff-dot-breathe");
+    expect(must(waitingDot, "waiting dot rule").body).toContain("var(--color-text-warning");
+    expect(must(collapsedRail, "collapsed pill rail").body).toContain("var(--cxh-rail-arrow)");
+    expect(collapsedRail?.body).toContain('fill="black"');
+    expect(must(expandedRail, "expanded fold rail").body).toMatch(
+      /linear-gradient\(var\(--cxh-rail-line\), var\(--cxh-rail-line\)\)\s+0 0 \/ 1px 100% no-repeat;/u,
+    );
+    expect(expandedRail?.body).not.toContain("50%");
+    const rawDesktopCss = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../src/desktop.css"),
+      "utf8",
+    );
+    expect(rawDesktopCss).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.cxh-handoff-dot\[data-dot-state="running"\][\s\S]*?animation:\s*none;/u,
+    );
+  });
+
+  it("folds long external handoff chains in virtual mode too and keeps fold expansion in memory only", async () => {
+    document.documentElement.lang = "zh-CN";
+    const storageMap = new Map<string, string>();
+    const storage: ExpandedStorage = {
+      getItem: (key) => storageMap.get(key) ?? null,
+      setItem: (key, value) => storageMap.set(key, value),
+    };
+    const ids = ["step4", "step3", "step2", "step1", "origin"] as const;
+    const externalSnapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [
+        { target: "step4", source: "step3", createdAtMs: 400 },
+        { target: "step3", source: "step2", createdAtMs: 300 },
+        { target: "step2", source: "step1", createdAtMs: 200 },
+        { target: "step1", source: "origin", createdAtMs: 100 },
+      ],
+      endpoints: {
+        step4: { harnessId: "claude-code", title: "步骤 4", status: "idle" },
+        step3: { harnessId: "codex", title: "步骤 3", status: "running" },
+        step2: { harnessId: "pi", title: "步骤 2", status: "waiting" },
+        step1: { harnessId: "codex", title: "步骤 1", status: "idle" },
+        origin: { harnessId: "codex", title: "起点", status: "idle" },
+      },
+    };
+
+    // Origin sorts first -> virtual mode draws [step4 (first), pill (+3), origin (last)].
+    const h1 = createHarness({ storage });
+    const list1 = sidebar();
+    const rows1 = [...ids].reverse().map((id) => makeListRow(list1, id, id, { agentIcon: "codex" }));
+    h1.setRows(rows1.map(({ row }) => row));
+    h1.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: externalSnapshot }));
+    await settle();
+
+    const anchor1 = must(rows1[0], "origin anchor").item;
+    const virtual1 = must(anchor1.querySelector(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`), "virtual");
+    expect(
+      [...virtual1.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
+        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+      ),
+    ).toEqual(["step4", "origin"]);
+    const pill1 = must(
+      virtual1.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "virtual pill",
+    );
+    expect(pill1.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 个会话");
+    pill1.click();
+    expect(
+      [...virtual1.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
+        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+      ),
+    ).toEqual(["step4", "step3", "step2", "step1", "origin"]);
+    // Fold state is in-memory only: nothing written to persistent storage.
+    expect(storageMap.size).toBe(0);
+    h1.dispose();
+    document.body.replaceChildren();
+
+    // Reactivating starts collapsed again.
+    const h2 = createHarness({ storage });
+    const list2 = sidebar();
+    const rows2 = [...ids].reverse().map((id) => makeListRow(list2, id, id, { agentIcon: "codex" }));
+    h2.setRows(rows2.map(({ row }) => row));
+    h2.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: externalSnapshot }));
+    await settle();
+    const pill2 = must(
+      rows2[0]?.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
+      "fresh pill",
+    );
+    expect(pill2.getAttribute("aria-expanded")).toBe("false");
+    h2.dispose();
+  });
+
+  it("updates folded pill dots when endpoint statuses change between running, idle, and waiting", async () => {
+    const harness = createHarness();
+    const list = sidebar();
+    const top = makeListRow(list, "step4", "Top", { agentIcon: "claude-code" });
+    harness.setRows([top.row]);
+    harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
+
+    const snapshotWith = (
+      s3: "running" | "waiting" | "idle" | "unknown",
+      s2: "running" | "waiting" | "idle" | "unknown",
+    ): ThreadLinksV1 => ({
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [
+        { target: "step4", source: "step3", createdAtMs: 400 },
+        { target: "step3", source: "step2", createdAtMs: 300 },
+        { target: "step2", source: "step1", createdAtMs: 200 },
+        { target: "step1", source: "origin", createdAtMs: 100 },
+      ],
+      endpoints: {
+        step4: { harnessId: "claude-code", title: "Top", status: "idle" },
+        step3: { harnessId: "codex", title: "Step 3", status: s3 },
+        step2: { harnessId: "pi", title: "Step 2", status: s2 },
+        step1: { harnessId: "codex", title: "Step 1", status: "idle" },
+        origin: { harnessId: "codex", title: "Origin", status: "idle" },
+      },
+    });
+    const dotStates = () =>
+      [...top.item.querySelectorAll<HTMLElement>(".cxh-handoff-dot")].map((dot) =>
+        dot.getAttribute("data-dot-state"),
+      );
+
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("running", "idle") }),
+    );
+    await settle();
+    expect(dotStates()).toEqual(["running", "idle", "idle"]);
+
+    // step3 transitions running -> idle and step2 transitions idle -> waiting.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("idle", "waiting") }),
+    );
+    await settle();
+    expect(dotStates()).toEqual(["idle", "waiting", "idle"]);
+  });
+
+  it("leaves the sidebar unchanged when a link snapshot arrives after unload", async () => {
+    const harness = createHarness();
+    const list = sidebar();
+    const successor = makeListRow(list, "ext-next", "Next", { agentIcon: "claude-code" });
+    const origin = makeListRow(list, "ext-origin", "Origin", { agentIcon: "codex" });
+    harness.setRows([successor.row, origin.row]);
+    harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
+    await settle();
+
+    harness.dispose();
+    const beforeHtml = list.innerHTML;
+    const snapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [{ target: "ext-next", source: "ext-origin", createdAtMs: 500 }],
+      endpoints: {
+        "ext-next": { harnessId: "claude-code", title: "Next", status: "running" },
+        "ext-origin": { harnessId: "codex", title: "Origin", status: "idle" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+
+    expect(list.innerHTML).toBe(beforeHtml);
+    expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+    expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   });
 });
 

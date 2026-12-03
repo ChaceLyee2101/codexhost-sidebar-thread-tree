@@ -1,5 +1,14 @@
 import type { DesktopExtensionApiV1 } from "@codexhost/shared-contracts";
-import { handoffRail } from "./handoff.js";
+import {
+  handoffCollapseLabel,
+  handoffCollapseTooltip,
+  handoffFoldLabel,
+  handoffFoldTooltip,
+  handoffPillDots,
+  handoffRail,
+  isHandoffChainFoldable,
+  type HandoffDotState,
+} from "./handoff.js";
 import { SIDEBAR_TREE_MOTION_ATTRIBUTE, cancelSidebarThreadTreeMotion } from "./motion.js";
 import {
   PATH_COLORS,
@@ -49,6 +58,7 @@ export const SIDEBAR_TREE_VIRTUAL_CLASS = "cxh-tree-virtual";
 export const SIDEBAR_TREE_ACTIONS_CLASS = "cxh-tree-actions";
 export const SIDEBAR_TREE_ACTION_CLASS = "cxh-tree-action";
 export const SIDEBAR_TREE_HANDOFF_CLASS = "cxh-tree-handoff";
+export const SIDEBAR_TREE_HANDOFF_FOLD_CLASS = "cxh-tree-handoff-fold";
 
 /** Each level indents children by the Web tree's 24px. */
 export const SIDEBAR_TREE_INDENT_PX = 24;
@@ -74,6 +84,8 @@ export const SIDEBAR_TREE_MENU_ATTRIBUTE = "data-codexhost-sidebar-tree-menu";
 export const SIDEBAR_TREE_KEY_ATTRIBUTE = "data-codexhost-sidebar-tree-key";
 /** The trees that follow a native root's own tree in its handoff group. */
 export const SIDEBAR_TREE_HANDOFF_ATTRIBUTE = "data-codexhost-sidebar-tree-handoff";
+/** The button that expands or collapses the middle Threads of a long handoff chain. */
+export const SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE = "data-codexhost-sidebar-tree-handoff-fold";
 /** Where an element sits on the handoff rail: `first`, `middle` or `last`. */
 export const SIDEBAR_TREE_RAIL_ATTRIBUTE = "data-handoff";
 /** The element after a native root row, which starts the rail at that row's icon. */
@@ -167,6 +179,11 @@ export interface SidebarThreadTreeSummaryTargets {
 export type SidebarThreadTreeNodeView = SidebarThreadTreeNode &
   SidebarThreadTreeDisplay & { opens?: SidebarThreadTreeSummaryTargets };
 
+export interface SidebarThreadTreeHandoffFold {
+  chainKey: string;
+  expanded: boolean;
+}
+
 export interface SidebarThreadTreeView extends Omit<SidebarThreadTreeRoot, "nodes"> {
   nodes: SidebarThreadTreeNodeView[];
   /** The root as a codexhost row, used when the tree stands in for another member's row. */
@@ -175,6 +192,8 @@ export interface SidebarThreadTreeView extends Omit<SidebarThreadTreeRoot, "node
   opens?: SidebarThreadTreeSummaryTargets;
   /** The trees of the Threads this one continues after context handoffs, in display order. */
   handoff?: SidebarThreadTreeView[];
+  /** Fold state of middle handoff Threads when the chain has more than 2 middle entries. */
+  handoffFold?: SidebarThreadTreeHandoffFold;
 }
 
 /** What a codexhost row shows after its title: its state, or Desktop's unread mark. */
@@ -219,6 +238,8 @@ export interface SidebarThreadTreeHandlers {
    * started in a folder that is not a project: the menu Desktop shows for the open Thread.
    */
   menu(threadId: string, source: Element): void;
+  /** Expands or collapses the folded middle Threads of a long handoff chain. */
+  toggleHandoff?(chainKey: string, source: Element): void;
 }
 
 interface TreeMetrics {
@@ -980,8 +1001,80 @@ function presentationOf(view: SidebarThreadTreeView, withRoot: boolean, locale: 
   return JSON.stringify([locale, ...presentationValue(view, withRoot)]);
 }
 
-function unitsPresentation(units: readonly SidebarThreadTreeView[], locale: string): string {
-  return JSON.stringify([locale, units.map((unit) => presentationValue(unit, true))]);
+function unitsPresentation(
+  units: readonly SidebarThreadTreeView[],
+  locale: string,
+  fold: SidebarThreadTreeHandoffFold | null = null,
+): string {
+  return JSON.stringify([locale, fold, units.map((unit) => presentationValue(unit, true))]);
+}
+
+function dotStateOf(status: SidebarThreadTreeStatus): HandoffDotState {
+  if (status === "running") return "running";
+  if (status === "pending") return "waiting";
+  return "idle";
+}
+
+function handoffFoldRow(
+  ownerDocument: Document,
+  middle: readonly SidebarThreadTreeView[],
+  fold: SidebarThreadTreeHandoffFold,
+  locale: string,
+): HTMLElement {
+  const chinese = /^zh\b/iu.test(locale);
+  const wrapper = ownerDocument.createElement("div");
+  wrapper.className = SIDEBAR_TREE_HANDOFF_FOLD_CLASS;
+  wrapper.setAttribute("data-expanded", String(fold.expanded));
+  const button = ownerDocument.createElement("button");
+  button.type = "button";
+  button.className = "cxh-handoff-pill";
+  button.setAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE, fold.chainKey);
+  button.setAttribute("aria-expanded", String(fold.expanded));
+  if (fold.expanded) {
+    button.title = handoffCollapseTooltip(middle.length, chinese);
+    const label = ownerDocument.createElement("span");
+    label.className = "cxh-handoff-pill-label";
+    label.textContent = handoffCollapseLabel(chinese);
+    const arrow = ownerDocument.createElement("span");
+    arrow.className = "cxh-handoff-pill-chevron";
+    arrow.setAttribute("aria-hidden", "true");
+    button.append(label, arrow);
+  } else {
+    button.title = handoffFoldTooltip(
+      middle.map((unit) => ({ title: unit.root.title, agent: unit.root.harness.name })),
+    );
+    const { dots, overflow } = handoffPillDots(middle.map((unit) => dotStateOf(unit.status)));
+    const dotsEl = ownerDocument.createElement("span");
+    dotsEl.className = "cxh-handoff-dots";
+    dotsEl.setAttribute("aria-hidden", "true");
+    let runningIndex = 0;
+    for (const state of dots) {
+      const dot = ownerDocument.createElement("span");
+      dot.className = "cxh-handoff-dot";
+      dot.setAttribute("data-dot-state", state);
+      if (state === "running") {
+        dot.style.setProperty("--cxh-dot-i", String(runningIndex));
+        runningIndex += 1;
+      }
+      dotsEl.append(dot);
+    }
+    if (overflow > 0) {
+      const more = ownerDocument.createElement("span");
+      more.className = "cxh-handoff-dots-more";
+      more.setAttribute("data-overflow", String(overflow));
+      more.textContent = `+${String(overflow)}`;
+      dotsEl.append(more);
+    }
+    const label = ownerDocument.createElement("span");
+    label.className = "cxh-handoff-pill-label";
+    label.textContent = handoffFoldLabel(middle.length, chinese);
+    const arrow = ownerDocument.createElement("span");
+    arrow.className = "cxh-handoff-pill-chevron";
+    arrow.setAttribute("aria-hidden", "true");
+    button.append(dotsEl, label, arrow);
+  }
+  wrapper.append(button);
+  return wrapper;
 }
 
 type RailPlace = "first" | "middle" | "last";
@@ -1207,6 +1300,13 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
       const handlers = currentHandlers.get(container);
       event.stopPropagation();
       if (!handlers) return;
+      const fold = closestAttribute(event.target, SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE);
+      if (fold) {
+        event.preventDefault();
+        const chainKey = fold.getAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE);
+        if (chainKey) handlers.toggleHandoff?.(chainKey, fold);
+        return;
+      }
       const menu = closestAttribute(event.target, SIDEBAR_TREE_MENU_ATTRIBUTE);
       if (menu) {
         event.preventDefault();
@@ -1272,6 +1372,15 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
   container.addEventListener(
     "keydown",
     (event) => {
+      const fold = closestAttribute(event.target, SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE);
+      if (fold && (event.key === "Enter" || event.key === " ")) {
+        if (event.repeat) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const chainKey = fold.getAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE);
+        if (chainKey) currentHandlers.get(container)?.toggleHandoff?.(chainKey, fold);
+        return;
+      }
       const row = closestAttribute(event.target, SIDEBAR_TREE_NODE_ATTRIBUTE);
       if (!row || event.target !== row) {
         // Keys on codexhost controls stay with them; Desktop's row handles keys of its own.
@@ -1334,7 +1443,22 @@ function rebuild(container: HTMLElement, presentation: string, build: () => Node
           SIDEBAR_TREE_EXPAND_ATTRIBUTE,
         ) ?? null)
       : null;
+  const focusedFold =
+    active && container.contains(active)
+      ? (closestAttribute(active, SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE)?.getAttribute(
+          SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE,
+        ) ?? null)
+      : null;
   container.replaceChildren(...build());
+  if (focusedFold !== null) {
+    for (const fold of container.querySelectorAll<HTMLElement>(
+      `[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`,
+    )) {
+      if (fold.getAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE) !== focusedFold) continue;
+      fold.focus({ preventScroll: true });
+      return;
+    }
+  }
   if (focusedJump) {
     refocusJump(container, focusedJump);
     return;
@@ -1532,11 +1656,30 @@ export function renderSidebarThreadTreeRoot(
     currentLabels.set(group, labels);
     applyMetrics(group, metrics);
     const units = handoff;
-    rebuild(group, unitsPresentation(units, locale), () =>
-      units.map((unit, index) =>
-        unitBranch(ownerDocument, unit, labels, railPlace(index, units.length, false)),
-      ),
-    );
+    const foldable = isHandoffChainFoldable(units.length + 1);
+    const fold = foldable
+      ? (view.handoffFold ?? {
+          chainKey: units[units.length - 1]?.threadId ?? view.threadId,
+          expanded: false,
+        })
+      : null;
+    rebuild(group, unitsPresentation(units, locale, fold), () => {
+      if (!fold) {
+        return units.map((unit, index) =>
+          unitBranch(ownerDocument, unit, labels, railPlace(index, units.length, false)),
+        );
+      }
+      const middle = units.slice(0, -1);
+      const origin = units[units.length - 1];
+      const foldEl = handoffFoldRow(ownerDocument, middle, fold, locale);
+      if (!origin) return [foldEl];
+      if (!fold.expanded) return [foldEl, unitBranch(ownerDocument, origin, labels, "last")];
+      return [
+        foldEl,
+        ...middle.map((unit) => unitBranch(ownerDocument, unit, labels, "middle")),
+        unitBranch(ownerDocument, origin, labels, "last"),
+      ];
+    });
   }
 
   // The rail starts at the row's icon, on the first element after the row.
@@ -1594,20 +1737,47 @@ export function renderSidebarThreadTreeVirtual(
   currentLabels.set(container, labels);
   applyMetrics(container, metrics);
   if (item.firstElementChild !== container) api.dom.mount(container, item, "prepend");
+  const units = [view, ...handoff];
+  const foldable = handoff.length > 0 && isHandoffChainFoldable(units.length);
+  const fold = foldable
+    ? (view.handoffFold ?? {
+        chainKey: units[units.length - 1]?.threadId ?? view.threadId,
+        expanded: false,
+      })
+    : null;
   const presentation =
     handoff.length === 0
       ? presentationOf(view, true, locale)
-      : unitsPresentation([view, ...handoff], locale);
+      : unitsPresentation(units, locale, fold);
   rebuild(container, presentation, () => {
-    const units = [view, ...handoff];
-    return units.map((unit, index) =>
-      unitBranch(
-        ownerDocument,
-        unit,
-        labels,
-        handoff.length === 0 ? null : railPlace(index, units.length, true),
-      ),
-    );
+    if (!fold) {
+      return units.map((unit, index) =>
+        unitBranch(
+          ownerDocument,
+          unit,
+          labels,
+          handoff.length === 0 ? null : railPlace(index, units.length, true),
+        ),
+      );
+    }
+    const newest = units[0];
+    const middle = units.slice(1, -1);
+    const origin = units[units.length - 1];
+    const foldEl = handoffFoldRow(ownerDocument, middle, fold, locale);
+    if (!newest || !origin) return [foldEl];
+    if (!fold.expanded) {
+      return [
+        unitBranch(ownerDocument, newest, labels, "first"),
+        foldEl,
+        unitBranch(ownerDocument, origin, labels, "last"),
+      ];
+    }
+    return [
+      unitBranch(ownerDocument, newest, labels, "first"),
+      foldEl,
+      ...middle.map((unit) => unitBranch(ownerDocument, unit, labels, "middle")),
+      unitBranch(ownerDocument, origin, labels, "last"),
+    ];
   });
   return true;
 }

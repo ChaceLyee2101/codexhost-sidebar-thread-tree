@@ -26,7 +26,7 @@ Run `npm run package`, then import `dist/sidebar-thread-tree.zip` through **Impo
 
 - Never change a Thread on its own. Pin, rename and archive the user asks for go through the Thread's own row. A Desktop Thread without one gets Desktop's own **Chat actions** menu of the open Thread instead, opened only once the main view shows that Thread.
 - Leave the sidebar's own rows in place: add nodes with `api.dom.mount` and hide rows only with `api.dom.mark`, so turning the extension off restores the sidebar.
-- Read everything from codexhost's extension API. The extension has no backend, so codexhost starts no process for it; `npm run build` refuses a manifest that declares one. Do not read codexhost's files, make no network requests, and do not use `eval` or `new Function`. The marketplace rejects packages that do.
+- Read Thread trees, rows and unread state from codexhost's extension API. For cross-extension handoff links, accept only documented `codexhost:thread-links` v1 snapshots on `document`, validate every snapshot strictly, and use them only to draw lines in the sidebar; any script on the page can dispatch that event, which at most changes how the sidebar draws lines — no more than page scripts can already do. The extension has no backend, so codexhost starts no process for it; `npm run build` refuses a manifest that declares one. Do not read codexhost's files, make no network requests, and do not use `eval` or `new Function`. The marketplace rejects packages that do.
 - Check light and dark themes, and keep motion off under Reduce Motion.
 
 ## Open a pull request
@@ -68,7 +68,7 @@ npm run package   # 生成 dist/sidebar-thread-tree.zip
 
 - 插件不自行改动任何会话。用户要求的置顶、重命名和归档，都交给该会话自己的原生行执行。桌面端没有原生行的会话，改用 Desktop 为当前会话提供的「聊天操作」菜单，并且只在主界面已经显示这个会话后才弹出。
 - 不动侧栏的原生行。新节点用 `api.dom.mount` 添加，隐藏行只用 `api.dom.mark`，这样关闭插件就能恢复原样。
-- 所需数据一律通过 codexhost 的插件接口读取。插件没有后台，codexhost 不必为它启动任何进程；manifest 一旦声明后台，`npm run build` 会直接报错。不读取 codexhost 的文件，不发起网络请求，不使用 `eval` 或 `new Function`，插件市场会拒收这类安装包。
+- 会话树、侧栏行和未读状态通过 codexhost 的插件接口读取；跨插件连线只接受有文档的 `codexhost:thread-links` v1 快照，严格校验，且只用来在侧栏画线——页面上任何脚本都能发这个事件，但能做的只是改变侧栏怎样画线，这本来就是页面脚本能做到的事。插件没有后台，codexhost 不必为它启动任何进程；manifest 一旦声明后台，`npm run build` 会直接报错。不读取 codexhost 的文件，不发起网络请求，不使用 `eval` 或 `new Function`，插件市场会拒收这类安装包。
 - 浅色和深色主题都要检查，开启“减少动态效果”时不播放动效。
 
 ## 提交 PR

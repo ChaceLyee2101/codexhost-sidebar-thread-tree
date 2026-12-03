@@ -42,7 +42,8 @@
 
 /* The line keeps the color of Web's tree guides; the arrowheads take a text color. */
 .cxh-handoff[data-mode="root"]::before,
-.cxh-handoff-unit[data-handoff]::after {
+.cxh-handoff-unit[data-handoff]::after,
+.cxh-handoff-fold::after {
   --cxh-rail-line: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
   --cxh-rail-arrow: var(
     --dsw-alias-label-tertiary,
@@ -119,6 +120,148 @@
     linear-gradient(black, black) 0 0 / 1px calc(100% - 8px) no-repeat,
     url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
       0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
+}
+
+/*
+ * Collapsed middle handoffs pill (and its "Collapse" control once expanded): one row high,
+ * hanging on the chain's rail. While collapsed, the pill acts as a middle member of the chain:
+ * the segment from the origin enters it with an arrowhead, and a new segment leaves it upward to
+ * the newest Thread. Once expanded, the "Collapse" row sits beside a plain vertical rail line.
+ * Status dots reuse the sidebar's own status colors.
+ */
+.cxh-handoff-fold {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 28px;
+  --cxh-fold-cy: 14px;
+  padding-inline-start: var(--cxh-icon-left, 8px);
+  padding-inline-end: 6px;
+}
+
+.cxh-handoff-fold::after {
+  top: 0;
+  bottom: calc(-1 * var(--cxh-gap, 2px));
+}
+
+.cxh-handoff-fold[data-expanded="false"]::after {
+  background:
+    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0
+      top calc(var(--cxh-fold-cy) + 3px - 2px) / 45% 5px no-repeat,
+    var(--cxh-rail-line);
+  mask:
+    linear-gradient(black, black) 0 0 / 1px calc(var(--cxh-fold-cy) - 3px - 8px) no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-fold-cy) - 3px - 8px) / 100% 8px no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
+      0 calc(var(--cxh-fold-cy) + 3px - 2px) / 100% 10px no-repeat,
+    linear-gradient(black, black) 0 calc(var(--cxh-fold-cy) + 3px + 8px) / 1px 100% no-repeat;
+}
+
+.cxh-handoff-fold[data-expanded="true"]::after {
+  background: linear-gradient(var(--cxh-rail-line), var(--cxh-rail-line)) 0 0 / 1px 100% no-repeat;
+}
+
+.cxh-handoff-pill {
+  all: unset;
+  pointer-events: auto;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 16%, transparent));
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent));
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cxh-handoff-pill:hover {
+  color: var(--dsw-alias-text-secondary, currentColor);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.cxh-handoff-pill:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, Highlight);
+  outline-offset: 1px;
+}
+
+.cxh-handoff-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.cxh-handoff-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  flex: none;
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent)) 75%,
+    transparent
+  );
+}
+
+.cxh-handoff-dot[data-dot-state="running"] {
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-business-primary, #0285ff),
+    var(--dsw-alias-state-success-primary, #00a240)
+  );
+  animation: cxh-handoff-dot-breathe 2s ease-in-out infinite;
+  animation-delay: calc(var(--cxh-dot-i, 0) * 180ms);
+}
+
+.cxh-handoff-dot[data-dot-state="waiting"] {
+  background: var(--dsw-alias-state-warning-primary, #e25507);
+}
+
+.cxh-handoff-dots-more {
+  font-size: 10px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: 1px;
+}
+
+.cxh-handoff-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cxh-handoff-pill-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 8px;
+  height: 8px;
+  flex: none;
+}
+
+.cxh-handoff-pill-chevron::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.25px solid currentColor;
+  border-bottom: 1.25px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.cxh-handoff-pill[aria-expanded="true"] > .cxh-handoff-pill-chevron::before {
+  transform: translateY(1px) rotate(-135deg);
 }
 
 /*
@@ -294,5 +437,25 @@
   /* The ring shows a collapsed tree's state; it stays around the arrow too. */
   [role="treeitem"] [data-thread-icon-toggle] > [data-thread-ring][aria-hidden="true"] {
     visibility: visible;
+  }
+}
+
+@keyframes cxh-handoff-dot-breathe {
+  0%,
+  100% {
+    opacity: 0.4;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cxh-handoff-dot[data-dot-state="running"] {
+    animation: none;
+    opacity: 1;
+    transform: none;
   }
 }

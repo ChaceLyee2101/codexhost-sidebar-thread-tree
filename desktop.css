@@ -599,7 +599,8 @@ button.cxh-tree-identity {
 }
 
 :is(.cxh-tree-summary-line, .cxh-tree-children, .cxh-tree-handoff)[data-handoff-head]::after,
-.cxh-tree-branch[data-handoff]::after {
+.cxh-tree-branch[data-handoff]::after,
+.cxh-tree-handoff-fold::after {
   --cxh-rail-line: var(
     --color-border-heavy,
     var(--color-border, color-mix(in srgb, currentColor 18%, transparent))
@@ -688,6 +689,147 @@ button.cxh-tree-identity {
 }
 
 /*
+ * Collapsed middle handoffs pill (and its "Collapse" control once expanded): one row high,
+ * hanging on the chain's rail. While collapsed, the pill acts as a middle member of the chain:
+ * the segment from the origin enters it with an arrowhead, and a new segment leaves it upward to
+ * the newest Thread. Once expanded, the "Collapse" row sits beside a plain vertical rail line.
+ * Status dots reuse the sidebar's own status colors.
+ */
+.cxh-tree-handoff-fold {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: var(--cxh-row-h, 30px);
+  --cxh-icon-cy: calc(var(--cxh-row-h, 30px) / 2);
+  padding-inline-start: var(--cxh-icon-left, 32px);
+  padding-inline-end: var(--cxh-row-pad-end, 5px);
+}
+
+.cxh-tree-handoff-fold::after {
+  top: 0;
+  bottom: calc(-1 * var(--cxh-gap, 0px));
+}
+
+.cxh-tree-handoff-fold[data-expanded="false"]::after {
+  background:
+    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0
+      top calc(var(--cxh-icon-cy) + 3px - 2px) / 5px 5px no-repeat,
+    var(--cxh-rail-line);
+  mask:
+    linear-gradient(black, black) 0 0 / 1px calc(var(--cxh-icon-cy) - 3px - 8px) no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy) - 3px - 8px) / 100% 8px no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
+      0 calc(var(--cxh-icon-cy) + 3px - 2px) / 100% 10px no-repeat,
+    linear-gradient(black, black) 0 calc(var(--cxh-icon-cy) + 3px + 8px) / 1px 100% no-repeat;
+}
+
+.cxh-tree-handoff-fold[data-expanded="true"]::after {
+  background: linear-gradient(var(--cxh-rail-line), var(--cxh-rail-line)) 0 0 / 1px 100% no-repeat;
+}
+
+.cxh-handoff-pill {
+  all: unset;
+  pointer-events: auto;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--color-border, color-mix(in srgb, currentColor 16%, transparent));
+  background: color-mix(in srgb, var(--color-text-primary, currentColor) 4%, transparent);
+  color: var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent));
+  font-size: 11px;
+  line-height: 18px;
+  cursor: var(--cursor-interaction, pointer);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cxh-handoff-pill:hover {
+  color: var(--color-text-primary, currentColor);
+  background: var(
+    --color-background-secondary-ghost-hover,
+    color-mix(in srgb, currentColor 10%, transparent)
+  );
+}
+
+.cxh-handoff-pill:focus-visible {
+  outline: 2px solid var(--color-ring, Highlight);
+  outline-offset: 1px;
+}
+
+.cxh-handoff-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.cxh-handoff-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  flex: none;
+  background: color-mix(
+    in srgb,
+    var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent)) 75%,
+    transparent
+  );
+}
+
+.cxh-handoff-dot[data-dot-state="running"] {
+  background: color-mix(in srgb, var(--color-text-accent, #0285ff), var(--color-text-success, #00a240));
+  animation: cxh-handoff-dot-breathe 2s ease-in-out infinite;
+  animation-delay: calc(var(--cxh-dot-i, 0) * 180ms);
+}
+
+.cxh-handoff-dot[data-dot-state="waiting"] {
+  background: var(--color-text-warning, #e25507);
+}
+
+.cxh-handoff-dots-more {
+  font-size: 10px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: 1px;
+}
+
+.cxh-handoff-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cxh-handoff-pill-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 8px;
+  height: 8px;
+  flex: none;
+}
+
+.cxh-handoff-pill-chevron::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.25px solid currentColor;
+  border-bottom: 1.25px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.cxh-handoff-pill[aria-expanded="true"] > .cxh-handoff-pill-chevron::before {
+  transform: translateY(1px) rotate(-135deg);
+}
+
+/*
  * The Threads the first one continues stand behind it: their titles take the secondary text
  * color, so the Thread in use reads first. Not while one is running, waiting, unread or open, and
  * not under the pointer or keyboard focus, on its row or on the summary line under it, which is
@@ -729,8 +871,26 @@ button.cxh-tree-identity {
   }
 }
 
+@keyframes cxh-handoff-dot-breathe {
+  0%,
+  100% {
+    opacity: 0.4;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cxh-tree-status[data-status="running"] > svg {
     animation: none;
+  }
+
+  .cxh-handoff-dot[data-dot-state="running"] {
+    animation: none;
+    opacity: 1;
+    transform: none;
   }
 }

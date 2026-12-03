@@ -7,7 +7,19 @@ import type {
   ThreadTreeSnapshot,
   ThreadTreeStatus,
 } from "@codexhost/shared-contracts";
-import { handoffsOfTree, type HandoffLink } from "./handoff.js";
+import {
+  EMPTY_MERGED_HANDOFFS,
+  handoffChainKey,
+  isHandoffChainFoldable,
+  mergeHandoffs,
+  sameHandoffs,
+  type MergedHandoffSnapshot,
+} from "./handoff.js";
+import {
+  applyThreadLinksSnapshot,
+  subscribeThreadLinks,
+  type ThreadLinksV1,
+} from "./thread-links.js";
 import { delegationOrder, delegationTimesOfTree } from "./delegation.js";
 import {
   SIDEBAR_TREE_OWNED_SELECTOR,
@@ -241,8 +253,14 @@ export function activate(
   let disposed = false;
   let observedRows: readonly DesktopSidebarRow[] = [];
   let snapshot: ThreadTreeSnapshot | undefined;
-  /** Context handoffs of the latest snapshot. */
-  let handoffLinks: readonly HandoffLink[] = [];
+  /** External Thread link snapshots from page events, keyed by provider ID. */
+  const externalLinks = new Map<string, ThreadLinksV1>();
+  /** Merged context handoffs of the latest tree and external links. */
+  let handoffs: MergedHandoffSnapshot = EMPTY_MERGED_HANDOFFS;
+  /** Handoff chains whose middle Threads are expanded, kept in memory only. */
+  const expandedHandoffs = new Set<string>();
+  /** The open Thread that auto-expanded each foldable handoff chain, so manual collapse sticks. */
+  const autoExpandedHandoffs = new Map<string, string>();
   /** Delegation times of the latest snapshot, by child Thread; none before codexhost reports them. */
   let delegationTimes: ReadonlyMap<string, number> = new Map();
   /** The Threads the user expanded, remembered when Desktop opens again. */
@@ -273,6 +291,7 @@ export function activate(
   /** The color the way to the open Thread is drawn in, from the extension's settings. */
   let pathColor: PathColor = "neutral";
   let stopSettings: (() => void) | null = null;
+  let stopThreadLinks: (() => void) | null = null;
 
   const saveExpanded = (): void => {
     try {
@@ -463,6 +482,13 @@ export function activate(
     });
   };
 
+  const toggleHandoff = (chainKey: string): void => {
+    if (disposed || api.signal.aborted) return;
+    if (expandedHandoffs.has(chainKey)) expandedHandoffs.delete(chainKey);
+    else expandedHandoffs.add(chainKey);
+    apply();
+  };
+
   // A row press only opens: on the Web it also folds the open Thread, but on Desktop the first
   // press of a double-click on the open row's title is the start of a rename.
   const handlers: SidebarThreadTreeHandlers = {
@@ -470,6 +496,7 @@ export function activate(
     open: navigate,
     native: nativeRow,
     menu: openMenu,
+    toggleHandoff,
   };
 
   const stopWatch = (watch: UnreadWatch | null): void => {
@@ -581,13 +608,24 @@ export function activate(
       });
     }
 
+    const corroborated = new Set(handoffs.corroborated);
     const threads = new Map<string, SidebarThreadTreeThread>();
     for (const [threadId, node] of Object.entries(nodes)) {
       threads.set(threadId, {
         status: mapTreeStatus(node.status),
         archived: node.archived,
-        deleted: isDeleted(threadId, node, rows),
+        deleted: corroborated.has(threadId) ? false : isDeleted(threadId, node, rows),
         // The newest delegation first; Threads without a delegation time keep their id order.
+        order: delegationOrder(delegationTimes, threadId),
+        unread: unread.get(threadId) === true,
+      });
+    }
+    for (const [threadId, status] of Object.entries(handoffs.statuses)) {
+      if (threads.has(threadId)) continue;
+      threads.set(threadId, {
+        status: mapTreeStatus(status),
+        archived: false,
+        deleted: false,
         order: delegationOrder(delegationTimes, threadId),
         unread: unread.get(threadId) === true,
       });
@@ -597,13 +635,12 @@ export function activate(
     const way = new Set(
       current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current),
     );
-    // codexhost puts both Threads of every handoff among the tree's nodes.
     const plans = planSidebarThreadTree({
       parents,
       threads,
       rows: planned,
       expanded: isExpanded,
-      handoffs: handoffLinks,
+      handoffs: handoffs.links,
     });
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
     // nothing may be hidden for it there.
@@ -638,10 +675,15 @@ export function activate(
         ?.trim() || undefined;
     const display = (threadId: string): SidebarThreadTreeDisplay => {
       const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
-      const harnessId = node?.harnessId ?? nativeAgent(threadId) ?? "codex";
+      const fallback =
+        !node && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
+      const harnessId = node?.harnessId ?? fallback?.agent ?? nativeAgent(threadId) ?? "codex";
       const harness = harnessInfo(harnessId);
+      const describedTitle = node
+        ? node.title?.trim() || undefined
+        : fallback?.title?.trim() || undefined;
       return {
-        title: nativeTitle(threadId) ?? (node?.title?.trim() || undefined) ?? harness.name,
+        title: nativeTitle(threadId) ?? describedTitle ?? harness.name,
         agent: harnessId,
         harness,
         current: threadId === current,
@@ -660,20 +702,48 @@ export function activate(
           : { unread: { threadId: firstUnread, title: display(firstUnread).title } }),
       };
     };
+    const seenFoldKeys = new Set<string>();
+    const foldStateOf = (
+      tree: SidebarThreadTreeRoot,
+      handoff: readonly SidebarThreadTreeRoot[],
+    ): { chainKey: string; expanded: boolean } | undefined => {
+      if (handoff.length === 0 || !isHandoffChainFoldable(handoff.length + 1)) return undefined;
+      const chainIds = [tree.threadId, ...handoff.map((unit) => unit.threadId)];
+      const chainKey = handoffChainKey(chainIds);
+      if (!seenFoldKeys.has(chainKey)) {
+        seenFoldKeys.add(chainKey);
+        const middleIds = chainIds.slice(1, -1);
+        const openInMiddle =
+          current !== null && middleIds.some((id) => id === current || way.has(id));
+        if (openInMiddle) {
+          if (autoExpandedHandoffs.get(chainKey) !== current) {
+            autoExpandedHandoffs.set(chainKey, current);
+            expandedHandoffs.add(chainKey);
+          }
+        } else {
+          autoExpandedHandoffs.delete(chainKey);
+        }
+      }
+      return { chainKey, expanded: expandedHandoffs.has(chainKey) };
+    };
     const viewOf = (
       tree: SidebarThreadTreeRoot,
       handoff: readonly SidebarThreadTreeRoot[] = [],
-    ): SidebarThreadTreeView => ({
-      ...tree,
-      nodes: tree.nodes.map((node) => ({
-        ...node,
-        ...display(node.threadId),
-        opens: opensOf(node.activity),
-      })),
-      root: display(tree.threadId),
-      opens: opensOf(tree.activity),
-      ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
-    });
+    ): SidebarThreadTreeView => {
+      const handoffFold = foldStateOf(tree, handoff);
+      return {
+        ...tree,
+        nodes: tree.nodes.map((node) => ({
+          ...node,
+          ...display(node.threadId),
+          opens: opensOf(node.activity),
+        })),
+        root: display(tree.threadId),
+        opens: opensOf(tree.activity),
+        ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
+        ...(handoffFold ? { handoffFold } : {}),
+      };
+    };
     const locale = detectLocale(root);
     const labels = sidebarThreadTreeLabels(locale);
 
@@ -840,12 +910,22 @@ export function activate(
     stopSettings = null;
   };
 
+  const stopThreadLinksWatch = (): void => {
+    try {
+      stopThreadLinks?.();
+    } catch {
+      // The host is unloading the extension.
+    }
+    stopThreadLinks = null;
+  };
+
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
     cancelScheduledApply();
     stopUnreadWatches();
     stopSettingsWatch();
+    stopThreadLinksWatch();
     observer?.disconnect();
     clearSidebarThreadTree(api, root);
     lastTouchedRows.clear();
@@ -855,12 +935,25 @@ export function activate(
     cancelScheduledApply();
     stopUnreadWatches();
     stopSettingsWatch();
+    stopThreadLinksWatch();
     observer?.disconnect();
     cancelSidebarThreadTreeMotion();
   });
 
   mountSidebarThreadTreePathColors(api, root);
   watchSettings();
+  if (!disposed && !api.signal.aborted) {
+    stopThreadLinks = subscribeThreadLinks(root, (next) => {
+      if (disposed || api.signal.aborted) return;
+      if (!applyThreadLinksSnapshot(externalLinks, next)) return;
+      const nextHandoffs = mergeHandoffs(snapshot, externalLinks.values());
+      if (sameHandoffs(nextHandoffs, handoffs)) return;
+      handoffs = nextHandoffs;
+      if (!snapshot) return;
+      watchUnread([...Object.keys(snapshot.nodes), ...Object.keys(handoffs.threads)]);
+      scheduleApply();
+    });
+  }
 
   api.sidebar.observeRows((current) => {
     observedRows = current;
@@ -868,9 +961,9 @@ export function activate(
   });
   api.threads.watchTree((current) => {
     snapshot = current;
-    handoffLinks = handoffsOfTree(current).links;
+    handoffs = mergeHandoffs(current, externalLinks.values());
     delegationTimes = delegationTimesOfTree(current);
-    watchUnread(Object.keys(current.nodes));
+    watchUnread([...Object.keys(current.nodes), ...Object.keys(handoffs.threads)]);
     apply();
   });
 

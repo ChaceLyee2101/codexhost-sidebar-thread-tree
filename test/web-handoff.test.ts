@@ -10,6 +10,11 @@ import {
   type WebExtensionApi,
 } from "@codexhost/shared-contracts";
 import { activateWebHandoffs, threadIdOfRowKey, webTimeLabel } from "../src/web/handoff-web.js";
+import {
+  THREAD_LINKS_EVENT,
+  createEmptyThreadLinks,
+  type ThreadLinksV1,
+} from "../src/thread-links.js";
 
 const ID = "sidebar-thread-tree";
 const NOW = Date.UTC(2026, 10, 28, 8, 0, 0);
@@ -876,5 +881,416 @@ describe("the older Threads of a Web handoff group", () => {
     expect(titleIn(group, "claude").matches(older)).toBe(false);
     expect(titleIn(group, "codex").matches(older)).toBe(true);
     expect(titleIn(group, "child").matches(older)).toBe(false);
+  });
+});
+
+describe("external handoff links and folded middle pill on Web", () => {
+  it("draws external handoff links on codexhost:thread-links, honors host precedence and corroboration, and clears on empty snapshot", async () => {
+    document.documentElement.lang = "zh-CN";
+    const list = webSidebar();
+    const successor = webRow(list, "ext-next", "续接新会话", "claude-code");
+    const origin = webRow(list, "ext-origin", "原始对话", "codex");
+    const { stop } = webApi(
+      tree(
+        {
+          // Host node with unknown status and no title (normally excluded when no native row).
+          "host-backed": { harnessId: "gemini", status: "unknown" },
+        },
+        {},
+      ),
+    );
+    await settle();
+    expect(successor.branch.querySelector(".cxh-handoff")).toBeNull();
+
+    const snapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [
+        { target: "ext-next", source: "ext-origin", createdAtMs: 200 },
+        { target: "ext-origin", source: "host-backed", createdAtMs: 100 },
+        // Unanchored pair: neither endpoint has a visible native row.
+        { target: "ghost-next", source: "ghost-origin", createdAtMs: 300 },
+      ],
+      endpoints: {
+        "ext-next": { harnessId: "claude-code", title: "续接新会话", status: "running" },
+        "ext-origin": { harnessId: "codex", title: "原始对话", status: "idle" },
+        "host-backed": { harnessId: "codex", title: "External Title", status: "waiting" },
+        "ghost-next": { status: "unknown" },
+        "ghost-origin": { status: "unknown" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+
+    const group = must(successor.branch.querySelector(".cxh-handoff"), "external handoff group");
+    expect(hidden(origin.branch)).toBe(true);
+    expect(group.querySelector('[data-cxh-row-key="recent:ext-origin"]')).not.toBeNull();
+    // Corroborated titleless unknown-status endpoint without a native row is drawn using host's fields (`gemini`, not `waiting`).
+    const drawnBacked = must(
+      group.querySelector<HTMLElement>('[data-cxh-row-key="handoff:host-backed"]'),
+      "drawn host-backed row",
+    );
+    expect(drawnBacked.querySelector("[data-harness-id]")?.getAttribute("data-harness-id")).toBe(
+      "gemini",
+    );
+    expect(drawnBacked.querySelector(".titleText")?.textContent).toBe("Gemini CLI");
+    expect(drawnBacked.getAttribute("data-cxh-thread-status")).toBeNull();
+    // Unanchored external link without any visible native row is not drawn.
+    expect(document.querySelector('[data-cxh-row-key="handoff:ghost-next"]')).toBeNull();
+
+    // Valid empty snapshot clears that provider's links.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("example-plugin") }),
+    );
+    await settle();
+    expect(successor.branch.querySelector(".cxh-handoff")).toBeNull();
+    expect(hidden(origin.branch)).toBe(false);
+
+    // After dispose, subsequent link events are ignored.
+    stop();
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+    expect(successor.branch.querySelector(".cxh-handoff")).toBeNull();
+  });
+
+  it("draws links from two providers together and clears only the provider that sends an empty snapshot", async () => {
+    const list = webSidebar();
+    const a2 = webRow(list, "a2", "Alpha Next", "claude-code");
+    const a1 = webRow(list, "a1", "Alpha Start", "codex");
+    const b2 = webRow(list, "b2", "Beta Next", "claude-code");
+    const b1 = webRow(list, "b1", "Beta Start", "codex");
+    webApi(tree({}, {}));
+    await settle();
+
+    const alpha: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("alpha-plugin"),
+      links: [{ target: "a2", source: "a1", createdAtMs: 100 }],
+      endpoints: {
+        a2: { harnessId: "claude-code", title: "Alpha Next", status: "idle" },
+        a1: { harnessId: "codex", title: "Alpha Start", status: "idle" },
+      },
+    };
+    const beta: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("beta-plugin"),
+      links: [{ target: "b2", source: "b1", createdAtMs: 200 }],
+      endpoints: {
+        b2: { harnessId: "claude-code", title: "Beta Next", status: "idle" },
+        b1: { harnessId: "codex", title: "Beta Start", status: "idle" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: alpha }));
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: beta }));
+    await settle();
+
+    expect(a2.branch.querySelector('[data-cxh-row-key="recent:a1"]')).not.toBeNull();
+    expect(b2.branch.querySelector('[data-cxh-row-key="recent:b1"]')).not.toBeNull();
+
+    // Clearing alpha-plugin removes only alpha's link; beta's link stays drawn.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("alpha-plugin") }),
+    );
+    await settle();
+    expect(a2.branch.querySelector(".cxh-handoff")).toBeNull();
+    expect(hidden(a1.branch)).toBe(false);
+    expect(b2.branch.querySelector('[data-cxh-row-key="recent:b1"]')).not.toBeNull();
+    expect(hidden(b1.branch)).toBe(true);
+  });
+
+  it("folds middle handoffs only past 2, caps dots at 8 with overflow, supports click/keyboard toggle, auto-expands open middle, and respects reduced motion", async () => {
+    document.documentElement.lang = "zh-CN";
+    const chainOf = (ids: readonly string[]) =>
+      Object.fromEntries(
+        ids.slice(0, -1).map((id, index) => [
+          id,
+          { sourceThreadId: must(ids[index + 1], "source"), createdAtMs: 1000 - index },
+        ]),
+      );
+
+    // 2 middle Threads (4 total): shown in full, no pill.
+    const list4 = webSidebar();
+    const fourIds = ["w4", "w3", "w2", "w1"] as const;
+    const rows4 = fourIds.map((id) => webRow(list4, id, `Plan ${id}`, "codex"));
+    const api4 = webApi(
+      tree(
+        Object.fromEntries(fourIds.map((id) => [id, { title: `Plan ${id}` }])),
+        chainOf(fourIds),
+      ),
+    );
+    await settle();
+    expect(rows4[0]?.branch.querySelector("[data-cxh-handoff-fold]")).toBeNull();
+    expect(rows4[0]?.branch.querySelectorAll(".cxh-handoff-unit")).toHaveLength(3);
+    api4.stop();
+    document.body.replaceChildren();
+
+    // 3 middle Threads (5 total): collapsed into a pill with running/waiting/idle dots and tooltip.
+    const list5 = webSidebar();
+    const fiveIds = ["top", "m1", "m2", "m3", "origin"] as const;
+    const rows5 = fiveIds.map((id) =>
+      webRow(list5, id, `Plan ${id}`, id === "m2" ? "gemini" : "codex"),
+    );
+    const api5 = webApi(
+      tree(
+        {
+          top: { title: "Plan top" },
+          m1: { title: "Plan m1", status: "running" },
+          m2: { title: "Plan m2", status: "waiting", harnessId: "gemini" },
+          m3: { title: "Plan m3", status: "idle" },
+          origin: { title: "Plan origin" },
+        },
+        chainOf(fiveIds),
+      ),
+      { session: "top" },
+    );
+    await settle();
+
+    const group5 = must(rows5[0]?.branch.querySelector(".cxh-handoff"), "5-item group");
+    const pill5 = must(
+      group5.querySelector<HTMLButtonElement>("[data-cxh-handoff-fold]"),
+      "fold pill",
+    );
+    const foldWrap5 = must(pill5.closest<HTMLElement>(".cxh-handoff-fold"), "fold wrapper");
+    expect(foldWrap5.getAttribute("data-expanded")).toBe("false");
+    expect(pill5.getAttribute("aria-expanded")).toBe("false");
+    expect(pill5.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 个会话");
+    expect(pill5.title).toBe("Plan m1 · Codex\nPlan m2 · Gemini CLI\nPlan m3 · Codex");
+    expect(
+      [...pill5.querySelectorAll<HTMLElement>(".cxh-handoff-dot")].map((dot) =>
+        dot.getAttribute("data-dot-state"),
+      ),
+    ).toEqual(["running", "waiting", "idle"]);
+    expect(pill5.querySelector(".cxh-handoff-dots-more")).toBeNull();
+    expect(
+      [...group5.querySelectorAll("[data-cxh-row-key]")].map((row) =>
+        row.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["recent:origin"]);
+
+    // Click expands all middle Threads and shows "收起" with aria-expanded="true".
+    pill5.click();
+    const collapseBtn = must(
+      group5.querySelector<HTMLButtonElement>("[data-cxh-handoff-fold]"),
+      "collapse button",
+    );
+    expect(foldWrap5.getAttribute("data-expanded")).toBe("true");
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(collapseBtn.title).toBe("收起 3 个会话");
+    expect(collapseBtn.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("收起");
+    expect(
+      [...group5.querySelectorAll("[data-cxh-row-key]")].map((row) =>
+        row.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["recent:m1", "recent:m2", "recent:m3", "recent:origin"]);
+
+    // Keyboard Enter collapses and keeps focus; Space expands again.
+    collapseBtn.focus();
+    collapseBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(collapseBtn);
+    collapseBtn.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(collapseBtn);
+
+    // Collapse again, then open a middle Thread -> auto-expands.
+    collapseBtn.click();
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("false");
+    api5.open("m2");
+    await settle();
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(group5.querySelector('[data-cxh-row-key="recent:m2"]')).not.toBeNull();
+    api5.stop();
+    document.body.replaceChildren();
+
+    // More than 8 middle Threads (10 middle, 12 total) in English: 8 dots + "+2" + "+10 Threads".
+    document.documentElement.lang = "en";
+    const list12 = webSidebar();
+    const twelveIds = Array.from({ length: 12 }, (_, index) => `w${String(index)}`);
+    const rows12 = twelveIds.map((id) => webRow(list12, id, `Plan ${id}`, "codex"));
+    const api12 = webApi(
+      tree(
+        Object.fromEntries(
+          twelveIds.map((id) => [
+            id,
+            { title: `Plan ${id}`, status: id === "w10" ? "waiting" : "idle" },
+          ]),
+        ),
+        chainOf(twelveIds),
+      ),
+    );
+    await settle();
+    const pill12 = must(
+      rows12[0]?.branch.querySelector<HTMLButtonElement>("[data-cxh-handoff-fold]"),
+      "10-middle pill",
+    );
+    expect(pill12.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+10 Threads");
+    expect(pill12.querySelectorAll(".cxh-handoff-dot")).toHaveLength(8);
+    expect(pill12.querySelector('.cxh-handoff-dot[data-dot-state="waiting"]')).not.toBeNull();
+    expect(pill12.querySelector(".cxh-handoff-dots-more")?.textContent).toBe("+2");
+    api12.stop();
+
+    // Styles: running dot uses Web's existing running status color + breathing animation;
+    // waiting dot uses warning amber; reduced motion stops animation; collapsed pill draws a
+    // middle handoff arrow + break while expanded "Collapse" draws only a plain vertical line.
+    const [runningDot] = webCss(
+      (selector) => selector === '.cxh-handoff-dot[data-dot-state="running"]',
+    );
+    const [waitingDot] = webCss(
+      (selector) => selector === '.cxh-handoff-dot[data-dot-state="waiting"]',
+    );
+    const [collapsedRail] = webCss(
+      (selector) => selector === '.cxh-handoff-fold[data-expanded="false"]::after',
+    );
+    const [expandedRail] = webCss(
+      (selector) => selector === '.cxh-handoff-fold[data-expanded="true"]::after',
+    );
+    expect(must(runningDot, "running dot rule").body).toMatch(
+      /color-mix\(\s*in srgb,\s*var\(--dsw-alias-state-business-primary,\s*#0285ff\),\s*var\(--dsw-alias-state-success-primary,\s*#00a240\)\s*\)/u,
+    );
+    expect(runningDot?.body).not.toContain("--cxh-path-color");
+    expect(runningDot?.body).toContain("animation: cxh-handoff-dot-breathe");
+    expect(must(waitingDot, "waiting dot rule").body).toContain(
+      "var(--dsw-alias-state-warning-primary",
+    );
+    expect(must(collapsedRail, "collapsed pill rail").body).toContain("var(--cxh-rail-arrow)");
+    expect(collapsedRail?.body).toContain('fill="black"');
+    expect(must(expandedRail, "expanded fold rail").body).toMatch(
+      /linear-gradient\(var\(--cxh-rail-line\), var\(--cxh-rail-line\)\)\s+0 0 \/ 1px 100% no-repeat;/u,
+    );
+    expect(expandedRail?.body).not.toContain("50%");
+    const rawWebCss = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../src/web/web.css"),
+      "utf8",
+    );
+    expect(rawWebCss).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.cxh-handoff-dot\[data-dot-state="running"\][\s\S]*?animation:\s*none;/u,
+    );
+  });
+
+  it("folds long external handoff chains in virtual mode too and resets fold state on reactivation", async () => {
+    document.documentElement.lang = "zh-CN";
+    const externalSnapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [
+        { target: "step4", source: "step3", createdAtMs: 400 },
+        { target: "step3", source: "step2", createdAtMs: 300 },
+        { target: "step2", source: "step1", createdAtMs: 200 },
+        { target: "step1", source: "origin", createdAtMs: 100 },
+      ],
+      endpoints: {
+        step4: { harnessId: "claude-code", title: "步骤 4", status: "idle" },
+        step3: { harnessId: "codex", title: "步骤 3", status: "running" },
+        step2: { harnessId: "gemini", title: "步骤 2", status: "waiting" },
+        step1: { harnessId: "codex", title: "步骤 1", status: "idle" },
+        origin: { harnessId: "codex", title: "起点", status: "idle" },
+      },
+    };
+
+    const list1 = webSidebar();
+    const origin1 = webRow(list1, "origin", "起点", "codex");
+    const api1 = webApi(tree({}, {}));
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: externalSnapshot }));
+    await settle();
+
+    const group1 = must(origin1.branch.querySelector(".cxh-handoff"), "virtual external group");
+    expect(group1.getAttribute("data-mode")).toBe("virtual");
+    expect(
+      [...group1.querySelectorAll("[data-cxh-row-key]")].map((row) =>
+        row.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["handoff:step4", "recent:origin"]);
+    const pill1 = must(
+      group1.querySelector<HTMLButtonElement>("[data-cxh-handoff-fold]"),
+      "virtual external pill",
+    );
+    expect(pill1.getAttribute("aria-expanded")).toBe("false");
+    pill1.click();
+    expect(pill1.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      [...group1.querySelectorAll("[data-cxh-row-key]")].map((row) =>
+        row.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["handoff:step4", "handoff:step3", "handoff:step2", "handoff:step1", "recent:origin"]);
+    api1.stop();
+    document.body.replaceChildren();
+
+    // Reactivating starts collapsed again (in-memory only).
+    const list2 = webSidebar();
+    const origin2 = webRow(list2, "origin", "起点", "codex");
+    const api2 = webApi(tree({}, {}));
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: externalSnapshot }));
+    await settle();
+    const pill2 = must(
+      origin2.branch.querySelector<HTMLButtonElement>("[data-cxh-handoff-fold]"),
+      "fresh virtual pill",
+    );
+    expect(pill2.getAttribute("aria-expanded")).toBe("false");
+    api2.stop();
+  });
+
+  it("updates folded pill dots when endpoint statuses change between running, idle, and waiting", async () => {
+    const list = webSidebar();
+    const top = webRow(list, "step4", "Top", "claude-code");
+    webApi(tree({}, {}));
+    await settle();
+
+    const snapshotWith = (
+      s3: "running" | "waiting" | "idle" | "unknown",
+      s2: "running" | "waiting" | "idle" | "unknown",
+    ): ThreadLinksV1 => ({
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [
+        { target: "step4", source: "step3", createdAtMs: 400 },
+        { target: "step3", source: "step2", createdAtMs: 300 },
+        { target: "step2", source: "step1", createdAtMs: 200 },
+        { target: "step1", source: "origin", createdAtMs: 100 },
+      ],
+      endpoints: {
+        step4: { harnessId: "claude-code", title: "Top", status: "idle" },
+        step3: { harnessId: "codex", title: "Step 3", status: s3 },
+        step2: { harnessId: "gemini", title: "Step 2", status: s2 },
+        step1: { harnessId: "codex", title: "Step 1", status: "idle" },
+        origin: { harnessId: "codex", title: "Origin", status: "idle" },
+      },
+    });
+    const dotStates = () =>
+      [...top.branch.querySelectorAll<HTMLElement>(".cxh-handoff-dot")].map((dot) =>
+        dot.getAttribute("data-dot-state"),
+      );
+
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("running", "idle") }),
+    );
+    await settle();
+    expect(dotStates()).toEqual(["running", "idle", "idle"]);
+
+    // step3 transitions running -> idle and step2 transitions idle -> waiting.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("idle", "waiting") }),
+    );
+    await settle();
+    expect(dotStates()).toEqual(["idle", "waiting", "idle"]);
+  });
+
+  it("leaves the sidebar unchanged when a link snapshot arrives after unload", async () => {
+    const list = webSidebar();
+    const successor = webRow(list, "ext-next", "Next", "claude-code");
+    const origin = webRow(list, "ext-origin", "Origin", "codex");
+    const { stop } = webApi(tree({}, {}));
+    await settle();
+
+    stop();
+    const beforeHtml = list.innerHTML;
+    const snapshot: ThreadLinksV1 = {
+      ...createEmptyThreadLinks("example-plugin"),
+      links: [{ target: "ext-next", source: "ext-origin", createdAtMs: 500 }],
+      endpoints: {
+        "ext-next": { harnessId: "claude-code", title: "Next", status: "running" },
+        "ext-origin": { harnessId: "codex", title: "Origin", status: "idle" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+
+    expect(list.innerHTML).toBe(beforeHtml);
+    expect(successor.branch.querySelector(".cxh-handoff")).toBeNull();
+    expect(hidden(origin.branch)).toBe(false);
   });
 });
