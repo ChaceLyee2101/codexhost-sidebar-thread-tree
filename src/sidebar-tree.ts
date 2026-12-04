@@ -336,7 +336,7 @@ export function activate(
   const remoteWatches = new Map<string, RemoteWatch>();
   function reconcileRemoteRows(rows: readonly DesktopSidebarRow[]) {
     const watch = api.threads.watchHostTree;
-    if (!watch) return;
+    if (!api.capabilities?.hostScopedThreads || !watch) return;
     const hosts = new Set(
       rows.flatMap((row) =>
         row.hostId?.startsWith("remote-ssh") && row.isConnected() ? [row.hostId] : [],

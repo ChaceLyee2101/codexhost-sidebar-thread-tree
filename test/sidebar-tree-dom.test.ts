@@ -170,7 +170,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function createHarness(
   options: SidebarThreadTreeOptions = {},
-  host: { unreadThrows?: boolean; watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
+  host: { omitScopedCapability?: boolean; unreadThrows?: boolean; watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
 ) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
@@ -184,6 +184,7 @@ function createHarness(
   const api: DesktopExtensionApiV1 = {
     id: "sidebar-thread-tree",
     apiVersion: 1,
+    ...(host.watchHostTree && !host.omitScopedCapability ? { capabilities: { hostScopedThreads: true as const } } : {}),
     signal: abort.signal,
     sidebar: {
       observeRows(cb) {
@@ -5569,9 +5570,12 @@ it("opens unmounted SSH children on the owning Host and reports isolated unread 
 });
 
 it("keeps remote rows flat on an older Host even when obsolete settings remain", async () => {
+  const watchHostTree = vi.fn(() => () => {});
   const h = createHarness(
     {},
     {
+      omitScopedCapability: true,
+      watchHostTree,
       storage: {
         get: async () => ({ sshHistory: '{"hostId":"remote-ssh:old"}' }),
         set: async (v) => v,
@@ -5586,6 +5590,7 @@ it("keeps remote rows flat on an older Host even when obsolete settings remain",
   h.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
   await settle();
   expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  expect(watchHostTree).not.toHaveBeenCalled();
   expect(h.openThread).not.toHaveBeenCalled();
 });
 

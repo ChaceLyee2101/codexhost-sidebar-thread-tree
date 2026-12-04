@@ -93,6 +93,7 @@ export type DesktopThreadUnreadSnapshot = Readonly<Record<string, boolean | null
 export interface DesktopExtensionApiV1 {
   readonly id: string;
   readonly apiVersion: 1;
+  readonly capabilities?: Readonly<{ hostScopedThreads: true }>;
   readonly signal: AbortSignal;
   sidebar: { observeRows(cb: (rows: readonly DesktopSidebarRow[]) => void): () => void };
   threads: {

@@ -2494,7 +2494,7 @@
     const remoteWatches = /* @__PURE__ */ new Map();
     function reconcileRemoteRows(rows) {
       const watch = api.threads.watchHostTree;
-      if (!watch) return;
+      if (!api.capabilities?.hostScopedThreads || !watch) return;
       const hosts = new Set(
         rows.flatMap(
           (row) => row.hostId?.startsWith("remote-ssh") && row.isConnected() ? [row.hostId] : []
