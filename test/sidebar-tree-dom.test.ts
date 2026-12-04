@@ -626,6 +626,26 @@ describe("sidebar-thread-tree DOM behavior", () => {
     expect(measure).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    SIDEBAR_TREE_SUMMARY_ATTRIBUTE,
+    SIDEBAR_TREE_CHILDREN_ATTRIBUTE,
+    SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
+  ])("removes a leftover %s container even when the row has no tree marks", (attribute) => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const { item, row } = makeListRow(list, "plain", "Plain");
+    const leftover = document.createElement("div");
+    leftover.setAttribute(attribute, "");
+    item.append(leftover);
+
+    harness.setRows([row]);
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+
+    expect(leftover.isConnected).toBe(false);
+    expect(row.element.isConnected).toBe(true);
+  });
+
   it("places the toggle before an Agent icon that sits outside the title trigger", () => {
     const harness = createHarness();
     const list = document.createElement("div");
