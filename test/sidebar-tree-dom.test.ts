@@ -5399,6 +5399,12 @@ describe("the open Thread's tree on Desktop", () => {
   });
 
   describe("observer scoping on Desktop", () => {
+    const flushObserverFrame = async () => {
+      await new Promise((done) => setTimeout(done, 0));
+      await new Promise((done) => requestAnimationFrame(() => done(undefined)));
+      await settle();
+    };
+
     it("ignores conversation-area streaming outside the sidebar without querying added nodes", async () => {
       const scroll = document.createElement("div");
       scroll.setAttribute("data-app-action-sidebar-scroll", "");
@@ -5424,7 +5430,7 @@ describe("the open Thread's tree on Desktop", () => {
           child: makeNode(PI, "idle", "Child"),
         },
       });
-      await settle();
+      await flushObserverFrame();
 
       const msg = document.createElement("div");
       msg.innerHTML = `<pre><code>streaming response</code></pre>`;
@@ -5476,12 +5482,12 @@ describe("the open Thread's tree on Desktop", () => {
           child: makeNode(PI, "idle", "Child"),
         },
       });
-      await settle();
+      await flushObserverFrame();
       expect(parent.item.hasAttribute("data-cx-sidebar-thread-tree-root-collapsed")).toBe(true);
 
       // Composer attribute change still reveals the open child.
       composer.setAttribute("data-above-composer-conversation-id", "child");
-      await settle();
+      await flushObserverFrame();
       expect(
         parent.item
           .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
@@ -5493,7 +5499,7 @@ describe("the open Thread's tree on Desktop", () => {
       const nextComposer = document.createElement("div");
       nextComposer.setAttribute("data-above-composer-conversation-id", "elsewhere");
       main.append(nextComposer);
-      await settle();
+      await flushObserverFrame();
       expect(
         parent.item
           .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
@@ -5510,15 +5516,15 @@ describe("the open Thread's tree on Desktop", () => {
       const parent2 = makeListRow(list2, "parent", "Old Title", { agentIcon: "codex" });
       const child2 = makeListRow(list2, "child", "Child", { agentIcon: "pi" });
       harness.setRows([parent2.row, child2.row]);
-      await settle();
+      await flushObserverFrame();
       parent2.row.element.setAttribute("data-app-action-sidebar-thread-title", "Renamed");
-      await settle();
+      await flushObserverFrame();
 
       const msg = document.createElement("div");
       msg.innerHTML = `<p>stream after remount</p>`;
       const msgQuerySpy = vi.spyOn(msg, "querySelector");
       transcript.append(msg);
-      await settle();
+      await flushObserverFrame();
       expect(msgQuerySpy).not.toHaveBeenCalled();
     });
   });
