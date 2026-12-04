@@ -1016,6 +1016,72 @@ describe("the open Thread's tree as drawn by web.css", () => {
       document.body.replaceChildren();
     }
   });
+
+  it("ignores conversation-area streaming without querying added nodes or rescheduling", async () => {
+    const sidebar = webSidebar([BUSY, OTHER]);
+    const conversation = document.createElement("main");
+    conversation.setAttribute("data-cx-region", "conversation");
+    document.body.append(conversation);
+
+    webApi({ open: "b2", parents: PARENTS });
+    await settle();
+    expect(way()).toContain("turn b2");
+
+    const sidebarScanSpy = vi.spyOn(sidebar, "querySelectorAll");
+    const msg = document.createElement("div");
+    msg.innerHTML = `<pre><code>streaming markdown</code></pre>`;
+    const msgQuerySpy = vi.spyOn(msg, "querySelector");
+    conversation.append(msg);
+    msg.remove();
+    await settle();
+
+    expect(msgQuerySpy).not.toHaveBeenCalled();
+    expect(sidebarScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("rebinds when the sidebar mounts late or is replaced", async () => {
+    const shell = document.createElement("div");
+    shell.setAttribute("data-cx-region", "app");
+    const conversation = document.createElement("main");
+    conversation.setAttribute("data-cx-region", "conversation");
+    shell.append(conversation);
+    document.body.append(shell);
+
+    webApi({ open: "b2", parents: PARENTS });
+    await settle();
+    expect(way()).toEqual([]);
+
+    const mountSidebar = () => {
+      const wrapper = document.createElement("div");
+      const region = document.createElement("div");
+      region.setAttribute("data-cx-region", "sidebar");
+      const list = document.createElement("div");
+      list.setAttribute("role", "group");
+      list.append(branch(BUSY));
+      region.append(list);
+      wrapper.append(region);
+      shell.prepend(wrapper);
+      return { wrapper, region };
+    };
+
+    const first = mountSidebar();
+    await settle();
+    expect(way()).toContain("turn b2");
+
+    first.wrapper.remove();
+    const second = mountSidebar();
+    await settle();
+    expect(way()).toContain("turn b2");
+
+    const sidebarScanSpy = vi.spyOn(second.region, "querySelectorAll");
+    const msg = document.createElement("div");
+    msg.innerHTML = `<p>streamed chunk</p>`;
+    const msgQuerySpy = vi.spyOn(msg, "querySelector");
+    conversation.append(msg);
+    await settle();
+    expect(msgQuerySpy).not.toHaveBeenCalled();
+    expect(sidebarScanSpy).not.toHaveBeenCalled();
+  });
 });
 
 function must<T>(value: T | null | undefined, label: string): T {

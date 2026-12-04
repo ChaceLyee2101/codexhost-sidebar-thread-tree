@@ -5,6 +5,7 @@ import {
   type MarkedPathColor,
   type PathColor,
 } from "../path-color.js";
+import { createSidebarObserver } from "./sidebar-observer.js";
 
 /**
  * The tree of the open Thread in codexhost Web's sidebar, in the color the extension's settings
@@ -308,9 +309,9 @@ export function activateWebPath(
     else queueMicrotask(apply);
   };
 
-  /** Whether a change can move the tree: Web's tree changed, or a mirror of it was drawn again. */
-  const touchesTree = (mutation: MutationRecord): boolean => {
-    if (mutation.type === "attributes") return true;
+  /** Fallback relevance check used only before `[data-cx-region="sidebar"]` mounts. */
+  const touchesTreeFallback = (mutation: MutationRecord): boolean => {
+    if (mutation.type === "attributes") return mutation.attributeName !== "data-cx-region";
     if (elementOf(mutation.target)?.closest(SIDEBAR_REGION_SELECTOR)) return true;
     return [...mutation.addedNodes, ...mutation.removedNodes].some(
       (node) =>
@@ -320,14 +321,15 @@ export function activateWebPath(
     );
   };
 
-  const observer = new view.MutationObserver((mutations) => {
-    if (!disposed && mutations.some(touchesTree)) schedule();
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  const sidebarObserver = createSidebarObserver(root, view, {
     attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE],
+    onMutations(mutations, attached) {
+      if (disposed) return;
+      if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();
+    },
+    onSidebarChange() {
+      if (!disposed) schedule();
+    },
   });
 
   const showThread = (threadId: string | null): void => {
@@ -419,7 +421,7 @@ export function activateWebPath(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    observer.disconnect();
+    sidebarObserver.stop();
     if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);
     for (const stop of stops.splice(0)) {
       try {

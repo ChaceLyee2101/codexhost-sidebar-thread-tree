@@ -5397,4 +5397,129 @@ describe("the open Thread's tree on Desktop", () => {
       }
     });
   });
+
+  describe("observer scoping on Desktop", () => {
+    it("ignores conversation-area streaming outside the sidebar without querying added nodes", async () => {
+      const scroll = document.createElement("div");
+      scroll.setAttribute("data-app-action-sidebar-scroll", "");
+      const list = document.createElement("div");
+      scroll.append(list);
+      const main = document.createElement("main");
+      const transcript = document.createElement("div");
+      const composer = document.createElement("div");
+      composer.setAttribute("data-above-composer-conversation-id", "elsewhere");
+      main.append(transcript, composer);
+      document.body.append(scroll, main);
+
+      const harness = createHarness();
+      const parent = makeListRow(list, "parent", "Parent", { agentIcon: "codex" });
+      const child = makeListRow(list, "child", "Child", { agentIcon: "pi" });
+      harness.setRows([parent.row, child.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { child: "parent" },
+        nodes: {
+          parent: makeNode(CODEX, "idle", "Parent"),
+          child: makeNode(PI, "idle", "Child"),
+        },
+      });
+      await settle();
+
+      const msg = document.createElement("div");
+      msg.innerHTML = `<pre><code>streaming response</code></pre>`;
+      const msgQuerySpy = vi.spyOn(msg, "querySelector");
+      const tooltip = document.createElement("div");
+      tooltip.setAttribute("data-radix-popper-content-wrapper", "");
+      tooltip.innerHTML = `<span>Tooltip</span>`;
+      const tooltipQuerySpy = vi.spyOn(tooltip, "querySelector");
+      const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+      transcript.append(msg);
+      msg.remove();
+      document.body.append(tooltip);
+      tooltip.remove();
+      await settle();
+
+      expect(msgQuerySpy).not.toHaveBeenCalled();
+      expect(tooltipQuerySpy).not.toHaveBeenCalled();
+      expect(rafSpy).not.toHaveBeenCalled();
+      rafSpy.mockRestore();
+    });
+
+    it("still follows composer changes and sidebar remounts once scoped to the sidebar", async () => {
+      const shell = document.createElement("div");
+      const sidebarHost = document.createElement("div");
+      const scroll = document.createElement("div");
+      scroll.setAttribute("data-app-action-sidebar-scroll", "");
+      const list = document.createElement("div");
+      scroll.append(list);
+      sidebarHost.append(scroll);
+
+      const main = document.createElement("main");
+      const transcript = document.createElement("div");
+      const composer = document.createElement("div");
+      composer.setAttribute("data-above-composer-conversation-id", "elsewhere");
+      main.append(transcript, composer);
+      shell.append(sidebarHost, main);
+      document.body.append(shell);
+
+      const harness = createHarness();
+      const parent = makeListRow(list, "parent", "Parent", { agentIcon: "codex" });
+      const child = makeListRow(list, "child", "Child", { agentIcon: "pi" });
+      harness.setRows([parent.row, child.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { child: "parent" },
+        nodes: {
+          parent: makeNode(CODEX, "idle", "Parent"),
+          child: makeNode(PI, "idle", "Child"),
+        },
+      });
+      await settle();
+      expect(parent.item.hasAttribute("data-cx-sidebar-thread-tree-root-collapsed")).toBe(true);
+
+      // Composer attribute change still reveals the open child.
+      composer.setAttribute("data-above-composer-conversation-id", "child");
+      await settle();
+      expect(
+        parent.item
+          .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
+          ?.getAttribute("aria-current"),
+      ).toBe("page");
+
+      // Replacing the composer portal element with a new one still updates the open thread.
+      composer.remove();
+      const nextComposer = document.createElement("div");
+      nextComposer.setAttribute("data-above-composer-conversation-id", "elsewhere");
+      main.append(nextComposer);
+      await settle();
+      expect(
+        parent.item
+          .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
+          ?.getAttribute("aria-current"),
+      ).toBeNull();
+
+      // Remounting the sidebar scroll container rebinds observation to the new container.
+      scroll.remove();
+      const scroll2 = document.createElement("div");
+      scroll2.setAttribute("data-app-action-sidebar-scroll", "");
+      const list2 = document.createElement("div");
+      scroll2.append(list2);
+      sidebarHost.append(scroll2);
+      const parent2 = makeListRow(list2, "parent", "Old Title", { agentIcon: "codex" });
+      const child2 = makeListRow(list2, "child", "Child", { agentIcon: "pi" });
+      harness.setRows([parent2.row, child2.row]);
+      await settle();
+      parent2.row.element.setAttribute("data-app-action-sidebar-thread-title", "Renamed");
+      await settle();
+
+      const msg = document.createElement("div");
+      msg.innerHTML = `<p>stream after remount</p>`;
+      const msgQuerySpy = vi.spyOn(msg, "querySelector");
+      transcript.append(msg);
+      await settle();
+      expect(msgQuerySpy).not.toHaveBeenCalled();
+    });
+  });
 });

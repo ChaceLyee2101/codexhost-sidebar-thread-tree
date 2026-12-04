@@ -418,6 +418,96 @@ function handoffCollapseTooltip(count, chinese) {
   return chinese ? `\u6536\u8D77 ${String(count)} \u4E2A\u4F1A\u8BDD` : `Collapse ${String(count)} Threads`;
 }
 
+// src/web/sidebar-observer.ts
+var SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
+var SIDEBAR_REGION_ATTRIBUTE = "data-cx-region";
+function createSidebarObserver(root, view, options) {
+  const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
+  const contentFilter = options.attributeFilter ? [...options.attributeFilter] : void 0;
+  const waitingFilter = contentFilter ? [.../* @__PURE__ */ new Set([...contentFilter, SIDEBAR_REGION_ATTRIBUTE])] : [SIDEBAR_REGION_ATTRIBUTE];
+  const sidebarObserveOptions = contentFilter ? { subtree: true, childList: true, attributes: true, attributeFilter: contentFilter } : { subtree: true, childList: true };
+  const waitingObserveOptions = {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: waitingFilter
+  };
+  let running = false;
+  let sidebar = null;
+  let observedParent = null;
+  const contentObserver = ObserverCtor ? new ObserverCtor((mutations) => {
+    if (!running) return;
+    if (sidebar === null) {
+      const found = root.querySelector(SIDEBAR_REGION_SELECTOR);
+      if (found) {
+        attach(found);
+        options.onSidebarChange?.(found);
+        return;
+      }
+      options.onMutations(mutations, false);
+      return;
+    }
+    options.onMutations(mutations, true);
+  }) : null;
+  const lifecycleObserver = ObserverCtor ? new ObserverCtor(() => {
+    if (!running) return;
+    if (sidebar && sidebar.isConnected && sidebar.matches(SIDEBAR_REGION_SELECTOR)) {
+      if (sidebar.parentElement !== observedParent) attach(sidebar);
+      return;
+    }
+    const next = root.querySelector(SIDEBAR_REGION_SELECTOR);
+    if (next) {
+      attach(next);
+      options.onSidebarChange?.(next);
+    } else {
+      enterWaiting();
+      options.onSidebarChange?.(null);
+    }
+  }) : null;
+  const attach = (element) => {
+    contentObserver?.disconnect();
+    lifecycleObserver?.disconnect();
+    sidebar = element;
+    observedParent = element.parentElement;
+    contentObserver?.observe(element, sidebarObserveOptions);
+    if (lifecycleObserver) {
+      lifecycleObserver.observe(element, {
+        attributes: true,
+        attributeFilter: [SIDEBAR_REGION_ATTRIBUTE],
+        subtree: false
+      });
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        lifecycleObserver.observe(parent, { childList: true, subtree: false });
+      }
+    }
+  };
+  const enterWaiting = () => {
+    contentObserver?.disconnect();
+    lifecycleObserver?.disconnect();
+    sidebar = null;
+    observedParent = null;
+    if (root.documentElement) contentObserver?.observe(root.documentElement, waitingObserveOptions);
+  };
+  const start = () => {
+    if (running) return;
+    running = true;
+    const found = root.querySelector(SIDEBAR_REGION_SELECTOR);
+    if (found) attach(found);
+    else enterWaiting();
+  };
+  const stop = () => {
+    if (!running) return;
+    running = false;
+    sidebar = null;
+    observedParent = null;
+    contentObserver?.disconnect();
+    lifecycleObserver?.disconnect();
+  };
+  const current = () => sidebar && sidebar.isConnected && sidebar.matches(SIDEBAR_REGION_SELECTOR) ? sidebar : null;
+  if (options.active !== false) start();
+  return { start, stop, current };
+}
+
 // src/web/handoff-web.ts
 var BRANCH_SELECTOR = "[data-thread-branch]";
 var ROW_SELECTOR = "[data-row-key]";
@@ -427,7 +517,7 @@ var SUMMARY_SELECTOR = "[data-thread-summary]";
 var LEADING_SLOT_SELECTOR = '[data-slot="sidebar.session.row.leading"]';
 var MOUNT_ATTRIBUTE = "data-cx-web-ext-mount";
 var MOUNT_SELECTOR = `[${MOUNT_ATTRIBUTE}]`;
-var SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
+var SIDEBAR_REGION_SELECTOR2 = '[data-cx-region="sidebar"]';
 var MIRROR_KEY_ATTRIBUTE = "data-cxh-row-key";
 var GROUP_CLASS = "cxh-handoff";
 var UNIT_CLASS = "cxh-handoff-unit";
@@ -610,7 +700,7 @@ function activateWebHandoffs(api, options = {}) {
     return `${String(mirror.id)}.${String(mirror.version)}`;
   };
   const nativeBranches = () => {
-    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
+    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR2) ?? root;
     const lists = /* @__PURE__ */ new Map();
     for (const branch of scope.querySelectorAll(BRANCH_SELECTOR)) {
       if (branch.closest(MOUNT_SELECTOR)) continue;
@@ -1162,37 +1252,44 @@ function activateWebHandoffs(api, options = {}) {
       queueMicrotask(apply);
     }
   };
-  const touchesSidebar = (mutation, target) => target.closest(SIDEBAR_REGION_SELECTOR) !== null || [...mutation.addedNodes, ...mutation.removedNodes].some(
-    (node) => node.nodeType === 1 && (node.matches(SIDEBAR_REGION_SELECTOR) || node.querySelector(`${SIDEBAR_REGION_SELECTOR}, ${BRANCH_SELECTOR}`) !== null)
+  const touchesSidebarFallback = (mutation, target) => target.closest(SIDEBAR_REGION_SELECTOR2) !== null || [...mutation.addedNodes, ...mutation.removedNodes].some(
+    (node) => node.nodeType === 1 && (node.matches(SIDEBAR_REGION_SELECTOR2) || node.querySelector(`${SIDEBAR_REGION_SELECTOR2}, ${BRANCH_SELECTOR}`) !== null)
   );
-  const observer = new view.MutationObserver((mutations) => {
-    if (disposed) return;
-    for (const mutation of mutations) {
-      const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
-      if (!target || target.closest(MOUNT_SELECTOR)) continue;
-      if (!touchesSidebar(mutation, target)) continue;
-      if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
-        continue;
-      if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
-        (node) => node.nodeType === 1 && node.matches(MOUNT_SELECTOR)
-      ))
-        continue;
-      scheduleApply();
-      return;
-    }
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  const sidebarObserver = createSidebarObserver(root, view, {
     attributeFilter: [
       "data-row-key",
       "data-thread-branch",
       "data-session-status",
       "aria-selected",
-      "aria-current",
-      "lang"
-    ]
+      "aria-current"
+    ],
+    onMutations(mutations, attached) {
+      if (disposed) return;
+      for (const mutation of mutations) {
+        const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+        if (!target || target.closest(MOUNT_SELECTOR)) continue;
+        if (!attached && !touchesSidebarFallback(mutation, target)) continue;
+        if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
+          continue;
+        if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
+          (node) => node.nodeType === 1 && node.matches(MOUNT_SELECTOR)
+        ))
+          continue;
+        scheduleApply();
+        return;
+      }
+    },
+    onSidebarChange() {
+      if (!disposed) scheduleApply();
+    }
+  });
+  const langObserver = new view.MutationObserver(() => {
+    if (!disposed) scheduleApply();
+  });
+  langObserver.observe(root.documentElement, {
+    attributes: true,
+    attributeFilter: ["lang"],
+    subtree: false
   });
   const syncHandoffs = () => {
     if (disposed) return;
@@ -1241,7 +1338,8 @@ function activateWebHandoffs(api, options = {}) {
     stopSession?.();
     view.clearInterval(timer);
     if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
-    observer.disconnect();
+    sidebarObserver.stop();
+    langObserver.disconnect();
     resizeObserver?.disconnect();
     for (const mirror of mirrors.values()) mirror.observer.disconnect();
     mirrors.clear();
@@ -1301,7 +1399,7 @@ var GUIDE_ATTRIBUTE = "data-thread-guide";
 var GUIDE_GROUP_SELECTOR = `[role="group"][${GUIDE_ATTRIBUTE}]`;
 var MOUNT_ATTRIBUTE2 = "data-cx-web-ext-mount";
 var MOUNT_SELECTOR2 = `[${MOUNT_ATTRIBUTE2}]`;
-var SIDEBAR_REGION_SELECTOR2 = '[data-cx-region="sidebar"]';
+var SIDEBAR_REGION_SELECTOR3 = '[data-cx-region="sidebar"]';
 var MIRROR_PLACE_ATTRIBUTE = "data-cxh-path";
 var MIRROR_TONE_ATTRIBUTE = "data-cxh-tone";
 var WEB_ACCENT = "var(--dsw-alias-state-business-primary, #0285ff)";
@@ -1433,7 +1531,7 @@ function activateWebPath(api, options = {}) {
     const way = /* @__PURE__ */ new Map();
     const toned = /* @__PURE__ */ new Map();
     if (openThreadId !== null && palette) {
-      const scope = root.querySelector(SIDEBAR_REGION_SELECTOR2) ?? root;
+      const scope = root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root;
       const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
         const mount = branch.closest(MOUNT_SELECTOR2);
         return !mount || mount.getAttribute(MOUNT_ATTRIBUTE2) === api.id;
@@ -1465,21 +1563,22 @@ function activateWebPath(api, options = {}) {
       rafId = view.requestAnimationFrame(apply);
     else queueMicrotask(apply);
   };
-  const touchesTree = (mutation) => {
-    if (mutation.type === "attributes") return true;
-    if (elementOf(mutation.target)?.closest(SIDEBAR_REGION_SELECTOR2)) return true;
+  const touchesTreeFallback = (mutation) => {
+    if (mutation.type === "attributes") return mutation.attributeName !== "data-cx-region";
+    if (elementOf(mutation.target)?.closest(SIDEBAR_REGION_SELECTOR3)) return true;
     return [...mutation.addedNodes, ...mutation.removedNodes].some(
-      (node) => node.nodeType === 1 && (node.matches(`[${BRANCH_ATTRIBUTE}], ${SIDEBAR_REGION_SELECTOR2}`) || node.querySelector(`[${BRANCH_ATTRIBUTE}]`) !== null)
+      (node) => node.nodeType === 1 && (node.matches(`[${BRANCH_ATTRIBUTE}], ${SIDEBAR_REGION_SELECTOR3}`) || node.querySelector(`[${BRANCH_ATTRIBUTE}]`) !== null)
     );
   };
-  const observer = new view.MutationObserver((mutations) => {
-    if (!disposed && mutations.some(touchesTree)) schedule();
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE]
+  const sidebarObserver = createSidebarObserver(root, view, {
+    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE],
+    onMutations(mutations, attached) {
+      if (disposed) return;
+      if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();
+    },
+    onSidebarChange() {
+      if (!disposed) schedule();
+    }
   });
   const showThread = (threadId) => {
     if (threadId === openThreadId) return;
@@ -1552,7 +1651,7 @@ function activateWebPath(api, options = {}) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    observer.disconnect();
+    sidebarObserver.stop();
     if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
     for (const stop of stops.splice(0)) {
       try {
@@ -1574,13 +1673,12 @@ function activateWebPath(api, options = {}) {
 // src/web/role-web.ts
 var HIDE_ROLE_AVATARS_SETTING = "hideRoleAvatars";
 var HIDE_ROLE_AVATARS_MARK = "hide-role-avatars";
-var SIDEBAR_REGION_SELECTOR3 = '[data-cx-region="sidebar"]';
 var MOUNT_ATTRIBUTE3 = "data-cx-web-ext-mount";
 var MOUNT_SELECTOR3 = `[${MOUNT_ATTRIBUTE3}]`;
 var ROLE_AGENT_ATTRIBUTE = "data-cxh-role-agent";
 var ICON_PX2 = 14;
 function hideRoleAvatarsOf(values) {
-  return !(typeof values === "object" && values !== null && values[HIDE_ROLE_AVATARS_SETTING] === false);
+  return typeof values === "object" && values !== null && values[HIDE_ROLE_AVATARS_SETTING] === true;
 }
 function tooltipHarnessName(avatar) {
   const raw = avatar.getAttribute("title") ?? avatar.getAttribute("aria-label") ?? "";
@@ -1674,7 +1772,7 @@ function activateWebRoleRows(api, options = {}) {
       clearMounts();
       return;
     }
-    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root;
+    const scope = sidebarObserver.current() ?? root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
     const { byId, byName } = collectSamples(scope);
     const active = /* @__PURE__ */ new Set();
     for (const toggle of scope.querySelectorAll("[data-thread-icon-toggle]")) {
@@ -1735,6 +1833,14 @@ function activateWebRoleRows(api, options = {}) {
       rafId = view.requestAnimationFrame(syncIcons);
     else queueMicrotask(syncIcons);
   };
+  const cancelScheduled = () => {
+    if (!scheduled) return;
+    scheduled = false;
+    if (rafId !== void 0) {
+      view.cancelAnimationFrame?.(rafId);
+      rafId = void 0;
+    }
+  };
   const apply = (hide) => {
     if (disposed || api.signal.aborted) return;
     if (hide !== marked) {
@@ -1742,8 +1848,14 @@ function activateWebRoleRows(api, options = {}) {
       if (hide) api.dom.mark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
       else api.dom.unmark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
     }
-    if (!hide) clearMounts();
-    else schedule();
+    if (!hide) {
+      sidebarObserver.stop();
+      cancelScheduled();
+      clearMounts();
+    } else {
+      sidebarObserver.start();
+      schedule();
+    }
   };
   const isOwnMutation = (mutation) => {
     if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
@@ -1757,15 +1869,31 @@ function activateWebRoleRows(api, options = {}) {
     }
     return false;
   };
-  const observer = new view.MutationObserver((mutations) => {
-    if (disposed || !marked) return;
-    if (mutations.some((m) => !isOwnMutation(m))) schedule();
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    attributeFilter: ["data-role-avatar", "data-role-badge", "data-harness-id", "title"]
+  const touchesRoleFallback = (mutation) => {
+    const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+    if (target?.closest("[data-thread-branch], [data-thread-icon-toggle], [data-harness-id]"))
+      return true;
+    if (mutation.type === "attributes")
+      return mutation.attributeName !== "title" && mutation.attributeName !== "data-cx-region";
+    return [...mutation.addedNodes, ...mutation.removedNodes].some(
+      (node) => node.nodeType === 1 && (node.matches(
+        "[data-thread-branch], [data-thread-icon-toggle], [data-harness-id], [data-role-avatar], [data-role-badge]"
+      ) || node.querySelector(
+        "[data-thread-icon-toggle], [data-harness-id], [data-role-avatar]"
+      ) !== null)
+    );
+  };
+  const sidebarObserver = createSidebarObserver(root, view, {
+    active: false,
+    attributeFilter: ["data-role-avatar", "data-role-badge", "data-harness-id", "title"],
+    onMutations(mutations, attached) {
+      if (disposed || !marked) return;
+      if (mutations.some((m) => !isOwnMutation(m) && (attached || touchesRoleFallback(m))))
+        schedule();
+    },
+    onSidebarChange() {
+      if (!disposed && marked) schedule();
+    }
   });
   if (typeof api.threads?.watchTree === "function") {
     try {
@@ -1805,17 +1933,17 @@ function activateWebRoleRows(api, options = {}) {
       },
       (error) => {
         warn("codexhost could not read the extension's settings", error);
-        if (!saved) apply(true);
+        if (!saved) apply(false);
       }
     );
   } else {
-    apply(true);
+    apply(false);
   }
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    observer.disconnect();
-    if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
+    sidebarObserver.stop();
+    cancelScheduled();
     for (const stop of stops.splice(0)) {
       try {
         stop();

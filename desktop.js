@@ -2705,6 +2705,7 @@
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
       lastTouchedRows = touched;
+      syncObserverScope();
     };
     const scheduleApply = () => {
       if (disposed || api.signal.aborted || applyScheduled) return;
@@ -2718,42 +2719,161 @@
         queueMicrotask(apply);
       }
     };
-    const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
-    const observer = ObserverCtor ? new ObserverCtor((mutations) => {
-      if (disposed || api.signal.aborted) return;
-      for (const mutation of mutations) {
-        const target = mutation.target instanceof view.Element ? mutation.target : mutation.target.parentElement;
-        if (!target) continue;
-        if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) continue;
-        if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) {
-          scheduleApply();
-          return;
-        }
+    const SIDEBAR_ATTRIBUTE_FILTER = [
+      ACTIVE_ATTRIBUTE2,
+      TITLE_ATTRIBUTE,
+      AGENT_ICON_ATTRIBUTE,
+      "data-app-action-sidebar-project-collapsed",
+      "data-app-action-sidebar-section-collapsed"
+    ];
+    const FALLBACK_ATTRIBUTE_FILTER = [...SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
+    const isSidebarMutationRelevant = (mutation, attached) => {
+      const target = mutation.target instanceof view.Element ? mutation.target : mutation.target.parentElement;
+      if (!target) return false;
+      if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) return false;
+      if (!attached) {
+        if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) return true;
         const touchesSidebar = target.closest(SIDEBAR_SELECTOR) !== null || target.closest('[role="listitem"]') !== null || [...mutation.addedNodes, ...mutation.removedNodes].some(
           (node) => node instanceof view.Element && !node.matches(SIDEBAR_TREE_OWNED_SELECTOR) && (node.matches(WATCHED_SELECTOR) || node.querySelector(WATCHED_SELECTOR) !== null)
         );
-        if (!touchesSidebar) continue;
-        if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
-          (node) => node instanceof view.Element && node.matches(SIDEBAR_TREE_OWNED_SELECTOR)
-        ))
-          continue;
+        if (!touchesSidebar) return false;
+      }
+      if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
+        (node) => node instanceof view.Element && node.matches(SIDEBAR_TREE_OWNED_SELECTOR)
+      ))
+        return false;
+      return true;
+    };
+    const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
+    let observedSidebar = null;
+    let observedSidebarParent = null;
+    let trackedComposers = [];
+    let composerAncestors = /* @__PURE__ */ new Set();
+    const collectAncestors = (element, into) => {
+      for (let parent = element.parentElement; parent; parent = parent.parentElement)
+        into.add(parent);
+    };
+    const sidebarObserver = ObserverCtor ? new ObserverCtor((mutations) => {
+      if (disposed || api.signal.aborted) return;
+      if (observedSidebar === null) {
+        if (root.querySelector(SIDEBAR_SELECTOR)) {
+          bindObservers();
+          scheduleApply();
+          return;
+        }
+        if (mutations.some((m) => isSidebarMutationRelevant(m, false))) scheduleApply();
+        return;
+      }
+      if (mutations.some((m) => isSidebarMutationRelevant(m, true))) scheduleApply();
+    }) : null;
+    const composerAttrObserver = ObserverCtor ? new ObserverCtor(() => {
+      if (disposed || api.signal.aborted) return;
+      if (observedSidebar) bindLifecycle();
+      scheduleApply();
+    }) : null;
+    const lifecycleObserver = ObserverCtor ? new ObserverCtor((mutations) => {
+      if (disposed || api.signal.aborted) return;
+      if (!observedSidebar || !observedSidebar.isConnected || !observedSidebar.matches(SIDEBAR_SELECTOR) || observedSidebar.parentElement !== observedSidebarParent) {
+        bindObservers();
         scheduleApply();
         return;
       }
+      const composerDisconnected = trackedComposers.some(
+        (portal) => !portal.isConnected || !portal.hasAttribute(COMPOSER_THREAD_ATTRIBUTE)
+      );
+      const composerAddedOrViewChanged = mutations.some((mutation) => {
+        if (mutation.type !== "childList") return false;
+        for (const node of mutation.addedNodes) {
+          if (node instanceof view.Element && node.hasAttribute(COMPOSER_THREAD_ATTRIBUTE))
+            return true;
+        }
+        return mutation.target instanceof view.Element && mutation.target !== root.body && mutation.target !== root.documentElement && composerAncestors.has(mutation.target);
+      });
+      if (composerDisconnected || composerAddedOrViewChanged) {
+        bindLifecycle();
+        scheduleApply();
+      }
     }) : null;
-    observer?.observe(root.documentElement, {
-      attributes: true,
-      attributeFilter: [
-        ACTIVE_ATTRIBUTE2,
-        TITLE_ATTRIBUTE,
-        COMPOSER_THREAD_ATTRIBUTE,
-        AGENT_ICON_ATTRIBUTE,
-        "data-app-action-sidebar-project-collapsed",
-        "data-app-action-sidebar-section-collapsed"
-      ],
-      childList: true,
-      subtree: true
-    });
+    const bindLifecycle = () => {
+      lifecycleObserver?.disconnect();
+      trackedComposers = [];
+      composerAncestors = /* @__PURE__ */ new Set();
+      if (!lifecycleObserver || !observedSidebar) return;
+      const watched = /* @__PURE__ */ new Set();
+      collectAncestors(observedSidebar, watched);
+      trackedComposers = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
+      for (const portal of trackedComposers) {
+        collectAncestors(portal, composerAncestors);
+        for (const ancestor of composerAncestors) watched.add(ancestor);
+      }
+      lifecycleObserver.observe(observedSidebar, {
+        attributes: true,
+        attributeFilter: ["data-app-action-sidebar-scroll"],
+        subtree: false
+      });
+      for (const ancestor of watched) {
+        lifecycleObserver.observe(ancestor, { childList: true, subtree: false });
+      }
+    };
+    const bindObservers = () => {
+      sidebarObserver?.disconnect();
+      composerAttrObserver?.disconnect();
+      lifecycleObserver?.disconnect();
+      trackedComposers = [];
+      composerAncestors = /* @__PURE__ */ new Set();
+      if (!sidebarObserver) return;
+      const sidebar = root.querySelector(SIDEBAR_SELECTOR);
+      if (sidebar) {
+        observedSidebar = sidebar;
+        observedSidebarParent = sidebar.parentElement;
+        sidebarObserver.observe(sidebar, {
+          attributes: true,
+          attributeFilter: SIDEBAR_ATTRIBUTE_FILTER,
+          childList: true,
+          subtree: true
+        });
+        composerAttrObserver?.observe(root.documentElement, {
+          attributes: true,
+          attributeFilter: [COMPOSER_THREAD_ATTRIBUTE],
+          subtree: true
+        });
+        bindLifecycle();
+      } else {
+        observedSidebar = null;
+        observedSidebarParent = null;
+        sidebarObserver.observe(root.documentElement, {
+          attributes: true,
+          attributeFilter: FALLBACK_ATTRIBUTE_FILTER,
+          childList: true,
+          subtree: true
+        });
+      }
+    };
+    const syncObserverScope = () => {
+      if (disposed || api.signal.aborted || !sidebarObserver) return;
+      if (observedSidebar === null) {
+        if (root.querySelector(SIDEBAR_SELECTOR)) bindObservers();
+        return;
+      }
+      if (!observedSidebar.isConnected || !observedSidebar.matches(SIDEBAR_SELECTOR) || observedSidebar.parentElement !== observedSidebarParent) {
+        bindObservers();
+        return;
+      }
+      const portals = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
+      if (portals.length !== trackedComposers.length || portals.some((portal, index) => portal !== trackedComposers[index])) {
+        bindLifecycle();
+      }
+    };
+    const disconnectObservers = () => {
+      sidebarObserver?.disconnect();
+      composerAttrObserver?.disconnect();
+      lifecycleObserver?.disconnect();
+      observedSidebar = null;
+      observedSidebarParent = null;
+      trackedComposers = [];
+      composerAncestors = /* @__PURE__ */ new Set();
+    };
+    bindObservers();
     const stopUnreadWatches = () => {
       stopWatch(currentWatch);
       if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
@@ -2813,7 +2933,7 @@
       stopUnreadWatches();
       stopSettingsWatch();
       stopThreadLinksWatch();
-      observer?.disconnect();
+      disconnectObservers();
       clearSidebarThreadTree(api, root);
       lastTouchedRows.clear();
     };
@@ -2822,7 +2942,7 @@
       stopUnreadWatches();
       stopSettingsWatch();
       stopThreadLinksWatch();
-      observer?.disconnect();
+      disconnectObservers();
       cancelSidebarThreadTreeMotion();
     });
     mountSidebarThreadTreePathColors(api, root);

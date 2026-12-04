@@ -1293,4 +1293,105 @@ describe("external handoff links and folded middle pill on Web", () => {
     expect(successor.branch.querySelector(".cxh-handoff")).toBeNull();
     expect(hidden(origin.branch)).toBe(false);
   });
+
+  it("ignores conversation-area streaming without querying added nodes or rescheduling", async () => {
+    const list = webSidebar();
+    const sidebar = must(list.closest<HTMLElement>('[data-cx-region="sidebar"]'), "sidebar");
+    const next = webRow(list, "next", "Next", "claude-code");
+    const prev = webRow(list, "prev", "Prev", "codex");
+    webApi(
+      tree(
+        {
+          next: { harnessId: "claude-code", title: "Next", status: "idle" },
+          prev: { harnessId: "codex", title: "Prev", status: "idle" },
+        },
+        { next: { sourceThreadId: "prev", createdAtMs: 5 } },
+      ),
+    );
+    await settle();
+    expect(next.branch.querySelector(".cxh-handoff")).not.toBeNull();
+    expect(hidden(prev.branch)).toBe(true);
+
+    const conversation = document.createElement("main");
+    conversation.setAttribute("data-cx-region", "conversation");
+    document.body.append(conversation);
+    await settle();
+
+    const sidebarScanSpy = vi.spyOn(sidebar, "querySelectorAll");
+    const msg = document.createElement("div");
+    msg.innerHTML = `<pre><code>streaming code block</code></pre>`;
+    const msgQuerySpy = vi.spyOn(msg, "querySelector");
+    conversation.append(msg);
+    msg.remove();
+    await settle();
+
+    expect(msgQuerySpy).not.toHaveBeenCalled();
+    expect(sidebarScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("rebinds when the sidebar is replaced and still reacts to document lang changes", async () => {
+    document.documentElement.lang = "en";
+    const shell = document.createElement("div");
+    shell.setAttribute("data-cx-region", "app");
+    const conversation = document.createElement("main");
+    conversation.setAttribute("data-cx-region", "conversation");
+    shell.append(conversation);
+    document.body.append(shell);
+
+    const buildSidebar = () => {
+      const wrapper = document.createElement("div");
+      const region = document.createElement("div");
+      region.setAttribute("data-cx-region", "sidebar");
+      const list = document.createElement("div");
+      list.setAttribute("role", "group");
+      region.append(list);
+      wrapper.append(region);
+      const top = webRow(list, "step4", "Top", "claude-code");
+      const origin = webRow(list, "origin", "Origin", "codex");
+      return { wrapper, region, top, origin };
+    };
+
+    const first = buildSidebar();
+    shell.prepend(first.wrapper);
+    webApi(
+      tree(
+        {
+          step4: { harnessId: "claude-code", title: "Top", status: "idle" },
+          step3: { harnessId: "codex", title: "Step 3", status: "idle" },
+          step2: { harnessId: "codex", title: "Step 2", status: "idle" },
+          step1: { harnessId: "codex", title: "Step 1", status: "idle" },
+          origin: { harnessId: "codex", title: "Origin", status: "idle" },
+        },
+        {
+          step4: { sourceThreadId: "step3", createdAtMs: 400 },
+          step3: { sourceThreadId: "step2", createdAtMs: 300 },
+          step2: { sourceThreadId: "step1", createdAtMs: 200 },
+          step1: { sourceThreadId: "origin", createdAtMs: 100 },
+        },
+      ),
+    );
+    await settle();
+    expect(first.top.branch.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 Threads");
+
+    // Remount the sidebar (e.g. desktop <-> phone drawer switch).
+    first.wrapper.remove();
+    const second = buildSidebar();
+    shell.prepend(second.wrapper);
+    await settle();
+    expect(second.top.branch.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 Threads");
+    expect(hidden(second.origin.branch)).toBe(true);
+
+    // Changing documentElement.lang updates localized pill labels.
+    document.documentElement.lang = "zh-CN";
+    await settle();
+    expect(second.top.branch.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 个会话");
+
+    // Streaming outside the remounted sidebar still does not query added nodes.
+    const msg = document.createElement("article");
+    msg.innerHTML = `<p>streamed text</p>`;
+    const msgQuerySpy = vi.spyOn(msg, "querySelector");
+    conversation.append(msg);
+    await settle();
+    expect(msgQuerySpy).not.toHaveBeenCalled();
+  });
 });

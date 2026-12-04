@@ -1,12 +1,13 @@
 import type { ThreadTreeSnapshot, WebExtensionApi, WebExtensionMount } from "@codexhost/shared-contracts";
 import { threadIdOfRowKey } from "./handoff-web.js";
+import { createSidebarObserver, SIDEBAR_REGION_SELECTOR } from "./sidebar-observer.js";
 
 /**
  * Role rows in codexhost Web's sidebar.
  *
  * codexhost Web shows a Role Thread's circular avatar in the icon slot and its Role name in a pill
- * before the title. When `hideRoleAvatars` is on (the default), this module marks the document so
- * `web.css` hides Role avatars on session rows in Web's sidebar:
+ * before the title. When `hideRoleAvatars` is turned on (off by default), this module marks the
+ * document so `web.css` hides Role avatars on session rows in Web's sidebar:
  * - Expandable Role parents (`[data-thread-icon-toggle]`) receive a mounted 14px icon for their
  *   underlying agent (from `api.threads.watchTree` + sampled native `[data-harness-id]` artwork or
  *   `api.harnesses.describe`), so at rest they show the agent icon beside the Role label and turn
@@ -17,15 +18,14 @@ import { threadIdOfRowKey } from "./handoff-web.js";
  * - Group chat rows (`[data-group-room-id]`) keep their own avatars untouched.
  *
  * The setting comes from `api.storage` and follows what the settings form saves. Until it is read,
- * nothing changes; if the host has no settings API or reading fails, it stays on. Turning the
- * setting off or disabling the extension unmarks the document and disposes every mounted icon,
- * restoring Web's sidebar as it is.
+ * nothing changes; if the host has no settings API or reading fails, it stays off so Web's native
+ * Role avatars remain visible. Turning the setting off or disabling the extension unmarks the
+ * document and disposes every mounted icon, restoring Web's sidebar as it is.
  */
 
 export const HIDE_ROLE_AVATARS_SETTING = "hideRoleAvatars";
 export const HIDE_ROLE_AVATARS_MARK = "hide-role-avatars";
 
-const SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
 const MOUNT_ATTRIBUTE = "data-cx-web-ext-mount";
 const MOUNT_SELECTOR = `[${MOUNT_ATTRIBUTE}]`;
 const ROLE_AGENT_ATTRIBUTE = "data-cxh-role-agent";
@@ -33,10 +33,10 @@ const ICON_PX = 14;
 
 /** Whether the extension's settings, as codexhost reports them, hide Role avatars on Web. */
 export function hideRoleAvatarsOf(values: unknown): boolean {
-  return !(
+  return (
     typeof values === "object" &&
     values !== null &&
-    (values as Record<string, unknown>)[HIDE_ROLE_AVATARS_SETTING] === false
+    (values as Record<string, unknown>)[HIDE_ROLE_AVATARS_SETTING] === true
   );
 }
 
@@ -174,7 +174,8 @@ export function activateWebRoleRows(
       clearMounts();
       return;
     }
-    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
+    const scope =
+      sidebarObserver.current() ?? root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
     const { byId, byName } = collectSamples(scope);
     const active = new Set<HTMLElement>();
 
@@ -243,6 +244,15 @@ export function activateWebRoleRows(
     else queueMicrotask(syncIcons);
   };
 
+  const cancelScheduled = (): void => {
+    if (!scheduled) return;
+    scheduled = false;
+    if (rafId !== undefined) {
+      view.cancelAnimationFrame?.(rafId);
+      rafId = undefined;
+    }
+  };
+
   const apply = (hide: boolean): void => {
     if (disposed || api.signal.aborted) return;
     if (hide !== marked) {
@@ -250,8 +260,14 @@ export function activateWebRoleRows(
       if (hide) api.dom.mark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
       else api.dom.unmark(root.documentElement, HIDE_ROLE_AVATARS_MARK);
     }
-    if (!hide) clearMounts();
-    else schedule();
+    if (!hide) {
+      sidebarObserver.stop();
+      cancelScheduled();
+      clearMounts();
+    } else {
+      sidebarObserver.start();
+      schedule();
+    }
   };
 
   const isOwnMutation = (mutation: MutationRecord): boolean => {
@@ -274,15 +290,37 @@ export function activateWebRoleRows(
     return false;
   };
 
-  const observer = new view.MutationObserver((mutations) => {
-    if (disposed || !marked) return;
-    if (mutations.some((m) => !isOwnMutation(m))) schedule();
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  /** Fallback relevance filter used only when no `[data-cx-region="sidebar"]` exists yet. */
+  const touchesRoleFallback = (mutation: MutationRecord): boolean => {
+    const target =
+      mutation.target.nodeType === 1 ? (mutation.target as Element) : mutation.target.parentElement;
+    if (target?.closest("[data-thread-branch], [data-thread-icon-toggle], [data-harness-id]"))
+      return true;
+    if (mutation.type === "attributes")
+      return mutation.attributeName !== "title" && mutation.attributeName !== "data-cx-region";
+    return [...mutation.addedNodes, ...mutation.removedNodes].some(
+      (node) =>
+        node.nodeType === 1 &&
+        ((node as Element).matches(
+          "[data-thread-branch], [data-thread-icon-toggle], [data-harness-id], [data-role-avatar], [data-role-badge]",
+        ) ||
+          (node as Element).querySelector(
+            "[data-thread-icon-toggle], [data-harness-id], [data-role-avatar]",
+          ) !== null),
+    );
+  };
+
+  const sidebarObserver = createSidebarObserver(root, view, {
+    active: false,
     attributeFilter: ["data-role-avatar", "data-role-badge", "data-harness-id", "title"],
+    onMutations(mutations, attached) {
+      if (disposed || !marked) return;
+      if (mutations.some((m) => !isOwnMutation(m) && (attached || touchesRoleFallback(m))))
+        schedule();
+    },
+    onSidebarChange() {
+      if (!disposed && marked) schedule();
+    },
   });
 
   if (typeof api.threads?.watchTree === "function") {
@@ -324,18 +362,18 @@ export function activateWebRoleRows(
       },
       (error: unknown) => {
         warn("codexhost could not read the extension's settings", error);
-        if (!saved) apply(true);
+        if (!saved) apply(false);
       },
     );
   } else {
-    apply(true);
+    apply(false);
   }
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    observer.disconnect();
-    if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);
+    sidebarObserver.stop();
+    cancelScheduled();
     for (const stop of stops.splice(0)) {
       try {
         stop();

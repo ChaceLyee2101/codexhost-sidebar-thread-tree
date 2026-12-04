@@ -26,6 +26,7 @@ import {
   subscribeThreadLinks,
   type ThreadLinksV1,
 } from "../thread-links.js";
+import { createSidebarObserver } from "./sidebar-observer.js";
 
 /**
  * Context handoffs in codexhost Web's sidebar.
@@ -1014,8 +1015,8 @@ export function activateWebHandoffs(
     }
   };
 
-  /** Whether a change can concern the sidebar's rows: inside the sidebar, or bringing it. */
-  const touchesSidebar = (mutation: MutationRecord, target: Element): boolean =>
+  /** Fallback relevance check used only before `[data-cx-region="sidebar"]` mounts. */
+  const touchesSidebarFallback = (mutation: MutationRecord, target: Element): boolean =>
     target.closest(SIDEBAR_REGION_SELECTOR) !== null ||
     [...mutation.addedNodes, ...mutation.removedNodes].some(
       (node) =>
@@ -1025,40 +1026,50 @@ export function activateWebHandoffs(
             null),
     );
 
-  const observer = new view.MutationObserver((mutations) => {
-    if (disposed) return;
-    for (const mutation of mutations) {
-      const target =
-        mutation.target.nodeType === 1
-          ? (mutation.target as Element)
-          : mutation.target.parentElement;
-      if (!target || target.closest(MOUNT_SELECTOR)) continue;
-      if (!touchesSidebar(mutation, target)) continue;
-      if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
-        continue;
-      if (
-        mutation.type === "childList" &&
-        [...mutation.addedNodes, ...mutation.removedNodes].every(
-          (node) => node.nodeType === 1 && (node as Element).matches(MOUNT_SELECTOR),
-        )
-      )
-        continue;
-      scheduleApply();
-      return;
-    }
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  const sidebarObserver = createSidebarObserver(root, view, {
     attributeFilter: [
       "data-row-key",
       "data-thread-branch",
       "data-session-status",
       "aria-selected",
       "aria-current",
-      "lang",
     ],
+    onMutations(mutations, attached) {
+      if (disposed) return;
+      for (const mutation of mutations) {
+        const target =
+          mutation.target.nodeType === 1
+            ? (mutation.target as Element)
+            : mutation.target.parentElement;
+        if (!target || target.closest(MOUNT_SELECTOR)) continue;
+        if (!attached && !touchesSidebarFallback(mutation, target)) continue;
+        if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
+          continue;
+        if (
+          mutation.type === "childList" &&
+          [...mutation.addedNodes, ...mutation.removedNodes].every(
+            (node) => node.nodeType === 1 && (node as Element).matches(MOUNT_SELECTOR),
+          )
+        )
+          continue;
+        scheduleApply();
+        return;
+      }
+    },
+    onSidebarChange() {
+      if (!disposed) scheduleApply();
+    },
+  });
+
+  // Watch `<html lang>` directly (non-subtree) so locale switches update localized fold/time labels
+  // without observing the rest of the document tree.
+  const langObserver = new view.MutationObserver(() => {
+    if (!disposed) scheduleApply();
+  });
+  langObserver.observe(root.documentElement, {
+    attributes: true,
+    attributeFilter: ["lang"],
+    subtree: false,
   });
 
   const syncHandoffs = (): void => {
@@ -1120,7 +1131,8 @@ export function activateWebHandoffs(
     stopSession?.();
     view.clearInterval(timer);
     if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);
-    observer.disconnect();
+    sidebarObserver.stop();
+    langObserver.disconnect();
     resizeObserver?.disconnect();
     for (const mirror of mirrors.values()) mirror.observer.disconnect();
     mirrors.clear();
