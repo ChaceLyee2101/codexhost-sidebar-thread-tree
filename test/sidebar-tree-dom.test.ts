@@ -613,6 +613,39 @@ describe("sidebar-thread-tree DOM behavior", () => {
     expect(omittedRow.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   });
 
+  it("checks a plain list's layout once per pass and rechecks after a native change", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const rows = ["first", "second", "third"].map((id) => makeListRow(list, id, id).row);
+    const measure = vi.spyOn(list, "getClientRects");
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+    harness.setRows(rows);
+    expect(measure).toHaveBeenCalledTimes(1);
+    harness.setRows(rows.slice(1));
+    expect(measure).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    SIDEBAR_TREE_SUMMARY_ATTRIBUTE,
+    SIDEBAR_TREE_CHILDREN_ATTRIBUTE,
+    SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
+  ])("removes a leftover %s container even when the row has no tree marks", (attribute) => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const { item, row } = makeListRow(list, "plain", "Plain");
+    const leftover = document.createElement("div");
+    leftover.setAttribute(attribute, "");
+    item.append(leftover);
+
+    harness.setRows([row]);
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+
+    expect(leftover.isConnected).toBe(false);
+    expect(row.element.isConnected).toBe(true);
+  });
+
   it("places the toggle before an Agent icon that sits outside the title trigger", () => {
     const harness = createHarness();
     const list = document.createElement("div");

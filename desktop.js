@@ -2143,6 +2143,8 @@
       row.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)?.remove();
       return;
     }
+    if (!item.hasAttribute(markAttribute(api.id, "root-collapsed")) && !item.hasAttribute(markAttribute(api.id, "root-expanded")) && !item.hasAttribute(markAttribute(api.id, "anchor")) && !ownedChild(item, SIDEBAR_TREE_SUMMARY_ATTRIBUTE) && !ownedChild(item, SIDEBAR_TREE_CHILDREN_ATTRIBUTE) && !ownedChild(item, SIDEBAR_TREE_VIRTUAL_ATTRIBUTE) && !ownedChild(item, SIDEBAR_TREE_HANDOFF_ATTRIBUTE) && !row.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`))
+      return;
     clearNativeRoot(api, row, item);
     clearHandoff(item);
     clearVirtual(api, item);
@@ -2250,11 +2252,9 @@
     if (status === "unknown") return "unknown";
     return "idle";
   }
-  function defaultIsRowListVisible(row) {
-    const list = row.closest('[role="listitem"]')?.parentElement;
-    if (!list) return false;
+  function defaultIsListVisible(list) {
     if (list.getClientRects().length > 0) return true;
-    const doc = row.ownerDocument;
+    const doc = list.ownerDocument;
     return (doc.body ?? doc.documentElement).getClientRects().length === 0;
   }
   function collectSampledIcons(rows) {
@@ -2297,7 +2297,6 @@
         return null;
       }
     })();
-    const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
     let disposed = false;
     let observedRows = [];
     let snapshot;
@@ -2538,6 +2537,18 @@
       const parents = snapshot.parents;
       const nodes = snapshot.nodes;
       const { mounted, sharedItems } = localMountedRows();
+      const visibilityByList = /* @__PURE__ */ new Map();
+      const isRowListVisible = (row) => {
+        if (options.isRowListVisible) return options.isRowListVisible(row);
+        const list = row.closest('[role="listitem"]')?.parentElement;
+        if (!list) return false;
+        let visible = visibilityByList.get(list);
+        if (visible === void 0) {
+          visible = defaultIsListVisible(list);
+          visibilityByList.set(list, visible);
+        }
+        return visible;
+      };
       const rows = byThread(mounted);
       nativeRows = rows;
       const sampledIcons = collectSampledIcons(observedRows);

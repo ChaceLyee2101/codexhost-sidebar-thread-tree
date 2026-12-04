@@ -179,12 +179,10 @@ function mapTreeStatus(status: ThreadTreeStatus): SidebarThreadTreeStatus {
   return "idle";
 }
 
-function defaultIsRowListVisible(row: HTMLElement): boolean {
-  const list = row.closest('[role="listitem"]')?.parentElement;
-  if (!list) return false;
+function defaultIsListVisible(list: HTMLElement): boolean {
   if (list.getClientRects().length > 0) return true;
   // In non-layout environments (e.g. jsdom), no element reports client rects unless mocked.
-  const doc = row.ownerDocument;
+  const doc = list.ownerDocument;
   return (doc.body ?? doc.documentElement).getClientRects().length === 0;
 }
 
@@ -248,7 +246,6 @@ export function activate(
             return null;
           }
         })();
-  const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
 
   let disposed = false;
   let observedRows: readonly DesktopSidebarRow[] = [];
@@ -566,6 +563,18 @@ export function activate(
     const parents: Readonly<Record<string, string>> = snapshot.parents;
     const nodes: Readonly<Record<string, ThreadTreeNode>> = snapshot.nodes;
     const { mounted, sharedItems } = localMountedRows();
+    const visibilityByList = new Map<HTMLElement, boolean>();
+    const isRowListVisible = (row: HTMLElement): boolean => {
+      if (options.isRowListVisible) return options.isRowListVisible(row);
+      const list = row.closest('[role="listitem"]')?.parentElement;
+      if (!list) return false;
+      let visible = visibilityByList.get(list);
+      if (visible === undefined) {
+        visible = defaultIsListVisible(list);
+        visibilityByList.set(list, visible);
+      }
+      return visible;
+    };
     const rows = byThread(mounted);
     nativeRows = rows;
     const sampledIcons = collectSampledIcons(observedRows);
