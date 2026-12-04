@@ -81,6 +81,10 @@ const ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
 const TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
 /** Desktop marks the Composer of the open Thread with its id. */
 const COMPOSER_THREAD_ATTRIBUTE = "data-above-composer-conversation-id";
+const COMPOSER_SELECTOR = `[${COMPOSER_THREAD_ATTRIBUTE}]`;
+const VIEW_STATE_ATTRIBUTES = ["data-app-shell-active-page", "inert", "aria-hidden", "hidden"];
+const INACTIVE_VIEW_SELECTOR =
+  '[data-app-shell-active-page="false"], [inert], [aria-hidden="true"], [hidden]';
 /** Nodes whose arrival or removal changes what the tree shows. */
 const WATCHED_SELECTOR = `${SIDEBAR_SELECTOR}, [${COMPOSER_THREAD_ATTRIBUTE}]`;
 /**
@@ -505,11 +509,12 @@ export function activate(
     });
   };
 
-  /** The Threads whose Composer the main view shows; Desktop shows one at a time. */
+  /** Retained Desktop pages may still have layout while another page is active. */
   const composerThreadIds = (): Set<string> => {
     const shown = new Set<string>();
     const all = new Set<string>();
-    for (const portal of root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)) {
+    for (const portal of root.querySelectorAll(COMPOSER_SELECTOR)) {
+      if (portal.closest(INACTIVE_VIEW_SELECTOR)) continue;
       const threadId = portal.getAttribute(COMPOSER_THREAD_ATTRIBUTE);
       if (!threadId) continue;
       all.add(threadId);
@@ -521,7 +526,7 @@ export function activate(
       )
         shown.add(threadId);
     }
-    // A hidden Composer of an earlier view may still name its own Thread.
+    // Desktop may hide an empty portal in the active Composer.
     return shown.size > 0 ? shown : all;
   };
 
@@ -547,14 +552,24 @@ export function activate(
         (id) => id === raw || [...remoteWatches.keys()].some((host) => historyKey(host, raw) === id),
       );
       if (matches.length === 1) return matches[0]!;
+      if (matches.length > 1) return null;
+      const hosts = [...remoteWatches].filter(
+        ([, entry]) => entry.tree && Object.hasOwn(entry.tree.nodes, raw),
+      );
+      const sameId = observedRows.filter(
+        (row) => row.isConnected() && row.threadId?.replace(/^local:/u, "") === raw,
+      );
+      if (!hosts.length) return sameId.some((row) => !row.isLocal) ? null : raw;
+      const host = hosts[0]?.[0];
       if (
-        [...remoteWatches.values()].some(
-          (entry) => entry.tree && Object.hasOwn(entry.tree.nodes, raw),
-        ) ||
-        observedRows.some((row) => !row.isLocal && row.threadId?.replace(/^local:/u, "") === raw)
+        hosts.length !== 1 ||
+        !host ||
+        (snapshot && Object.hasOwn(snapshot.nodes, raw)) ||
+        Object.hasOwn(handoffs.threads, raw) ||
+        sameId.some((row) => row.isLocal || row.hostId !== host)
       )
         return null;
-      return raw;
+      return historyKey(host, raw);
     }
     if (active.size === 1) return [...active][0]!;
     return null;
@@ -625,7 +640,9 @@ export function activate(
   const headerMenuOf = (threadId: string): HTMLElement | null => {
     const composers = composerThreadIds();
     if (composers.size !== 1 || !composers.has(threadId)) return null;
-    const triggers = [...root.querySelectorAll<HTMLElement>(HEADER_MENU_SELECTOR)];
+    const triggers = [...root.querySelectorAll<HTMLElement>(HEADER_MENU_SELECTOR)].filter(
+      (trigger) => !trigger.closest(INACTIVE_VIEW_SELECTOR),
+    );
     const shown = triggers.filter((trigger) => trigger.getClientRects().length > 0);
     const candidates = shown.length > 0 ? shown : triggers;
     const trigger = candidates.length === 1 ? candidates[0] : undefined;
@@ -1004,7 +1021,12 @@ export function activate(
           if (!target) continue;
           // The module's own nodes must not start another pass.
           if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) continue;
-          if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) {
+          if (
+            mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE ||
+            (mutation.attributeName &&
+              VIEW_STATE_ATTRIBUTES.includes(mutation.attributeName) &&
+              (target.matches(COMPOSER_SELECTOR) || target.querySelector(COMPOSER_SELECTOR)))
+          ) {
             scheduleApply();
             return;
           }
@@ -1037,6 +1059,7 @@ export function activate(
       ACTIVE_ATTRIBUTE,
       TITLE_ATTRIBUTE,
       COMPOSER_THREAD_ATTRIBUTE,
+      ...VIEW_STATE_ATTRIBUTES,
       AGENT_ICON_ATTRIBUTE,
       "data-app-action-sidebar-project-collapsed",
       "data-app-action-sidebar-section-collapsed",

@@ -953,6 +953,29 @@ describe("sidebar-thread-tree DOM behavior", () => {
     expect(row?.getAttribute("aria-current")).toBe("page");
   });
 
+  it("uses the active page's Composer and header when a background page still has layout", async () => {
+    const { harness, drawn } = expandedChild({ childMounted: false });
+    const page = (id: string, active: boolean) => {
+      const view = mainView(id);
+      const shell = document.createElement("section");
+      shell.setAttribute("data-app-shell-active-page", String(active));
+      shell.append(must(view.trigger.parentElement), view.composer);
+      document.body.append(shell);
+      for (const element of [view.composer, view.trigger]) {
+        Object.defineProperty(element, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 32)] });
+      }
+      return { shell, ...view };
+    };
+    const background = page("parent", false);
+    const current = page("child-1", true);
+    const press = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+    must(drawn.querySelector(".cxh-tree-title")).dispatchEvent(press);
+    await settle();
+    expect(harness.openThread).not.toHaveBeenCalled();
+    expect(current.keys).toEqual([{ key: "ArrowDown", openThread: "child-1" }]);
+    expect(background.keys).toEqual([]);
+  });
+
   it("never opens the menu while the main view shows another Thread", async () => {
     const { harness, drawn } = expandedChild({ childMounted: false });
     const view = mainView("parent");
@@ -5502,6 +5525,88 @@ describe("the open Thread's tree on Desktop", () => {
   });
 });
 
+it("updates active highlights when retained pages switch without changing their Composer nodes", async () => {
+  const h = createHarness();
+  const shell = (id: string, active: boolean) => {
+    const page = document.createElement("section");
+    page.setAttribute("data-app-shell-active-page", String(active));
+    const composer = document.createElement("div");
+    composer.setAttribute("data-above-composer-conversation-id", id);
+    Object.defineProperty(composer, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 32)] });
+    page.append(composer);
+    document.body.append(page);
+    return page;
+  };
+  const one = shell("child-a", true);
+  const two = shell("child-b", false);
+  const list = document.createElement("div");
+  document.body.append(list);
+  const parent = makeListRow(list, "parent", "Parent");
+  h.setRows([parent.row]);
+  h.setTree({
+    revision: 1, truncated: false,
+    parents: { "child-a": "parent", "child-b": "parent" },
+    nodes: {
+      parent: makeNode(CODEX, "idle", "Parent"),
+      "child-a": makeNode(PI, "idle", "Child A"),
+      "child-b": makeNode(PI, "idle", "Child B"),
+    },
+  });
+  const active = () =>
+    parent.item.querySelector('[aria-current="page"]')?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE);
+  expect(active()).toBe("child-a");
+  one.setAttribute("data-app-shell-active-page", "false");
+  two.setAttribute("data-app-shell-active-page", "true");
+  await vi.waitFor(() => expect(active()).toBe("child-b"));
+  two.setAttribute("inert", "");
+  await vi.waitFor(() => expect(active()).toBeUndefined());
+  two.removeAttribute("inert");
+  await vi.waitFor(() => expect(active()).toBe("child-b"));
+});
+
+it.each(["none", "local row", "local tree", "other SSH row"] as const)(
+  "highlights and reveals an unmounted SSH child only with unique ownership (%s)",
+  (collision) => {
+    const host = "remote-ssh-codex-managed:focus";
+    let receive!: (tree: ThreadTreeSnapshot | null) => void;
+    const h = createHarness({}, {
+      watchHostTree(id, callback) {
+        if (id === host) receive = callback;
+        return () => {};
+      },
+    });
+    const list = document.createElement("div");
+    const portal = document.createElement("div");
+    portal.setAttribute("data-above-composer-conversation-id", "child");
+    document.body.append(list, portal);
+    const parent = makeListRow(list, "parent", "Parent", { hostId: host, isLocal: false });
+    parent.row.element.dataset.appActionSidebarThreadHostId = host;
+    parent.row.element.dataset.appActionSidebarThreadId = "local:parent";
+    const rows = [parent.row];
+    if (collision === "local row") rows.push(makeListRow(list, "child", "Local").row);
+    if (collision === "other SSH row")
+      rows.push(makeListRow(list, "child", "Other SSH", { hostId: "remote-ssh:other", isLocal: false }).row);
+    h.setRows(rows);
+    if (collision === "local tree") {
+      h.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { child: "local-parent" },
+        nodes: { "local-parent": makeNode(CODEX, "idle", "Local parent"), child: makeNode(PI, "idle", "Local child") },
+      });
+    }
+    receive(threadTreeSnapshotSchema.parse({
+      revision: 1, truncated: false, parents: { child: "parent" },
+      nodes: { parent: makeNode(CODEX, "idle", "Parent"), child: makeNode(PI, "idle", "Child") },
+    }));
+    const toggle = must(parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`));
+    expect(toggle.getAttribute("aria-expanded")).toBe(collision === "none" ? "true" : "false");
+    if (collision !== "none") toggle.click();
+    const child = must(parent.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`));
+    expect(child.getAttribute("aria-current")).toBe(collision === "none" ? "page" : null);
+  },
+);
+
 it("opens unmounted SSH children on the owning Host and reports isolated unread marks and icons", async () => {
   const hosts = ["remote-ssh:one", "remote-ssh-codex-managed:two"];
   const callbacks = new Map<string, (tree: ThreadTreeSnapshot | null) => void>();
@@ -5555,6 +5660,7 @@ it("opens unmounted SSH children on the owning Host and reports isolated unread 
     must(root.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).click();
     const child = must(root.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`));
     expect(child.getAttribute("aria-disabled")).not.toBe("true");
+    expect(child.getAttribute("aria-current")).toBeNull();
     expect(child.querySelector("img")?.getAttribute("src")).toBe(
       "https://example.invalid/" + encodeURIComponent(hosts[index]!),
     );

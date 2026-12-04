@@ -2338,6 +2338,9 @@
   var ACTIVE_ATTRIBUTE2 = "data-app-action-sidebar-thread-active";
   var TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
   var COMPOSER_THREAD_ATTRIBUTE = "data-above-composer-conversation-id";
+  var COMPOSER_SELECTOR = `[${COMPOSER_THREAD_ATTRIBUTE}]`;
+  var VIEW_STATE_ATTRIBUTES = ["data-app-shell-active-page", "inert", "aria-hidden", "hidden"];
+  var INACTIVE_VIEW_SELECTOR = '[data-app-shell-active-page="false"], [inert], [aria-hidden="true"], [hidden]';
   var WATCHED_SELECTOR = `${SIDEBAR_SELECTOR}, [${COMPOSER_THREAD_ATTRIBUTE}]`;
   var HEADER_MENU_SELECTOR = '[data-app-shell-header-toolbar] button[aria-haspopup="menu"]';
   var MENU_WAIT_MS = 5e3;
@@ -2635,7 +2638,8 @@
     const composerThreadIds = () => {
       const shown = /* @__PURE__ */ new Set();
       const all = /* @__PURE__ */ new Set();
-      for (const portal of root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)) {
+      for (const portal of root.querySelectorAll(COMPOSER_SELECTOR)) {
+        if (portal.closest(INACTIVE_VIEW_SELECTOR)) continue;
         const threadId = portal.getAttribute(COMPOSER_THREAD_ATTRIBUTE);
         if (!threadId) continue;
         all.add(threadId);
@@ -2658,14 +2662,21 @@
       if (composers.size === 1) {
         const raw = [...composers][0].replace(/^local:/u, "");
         const matches = [...active].filter(
-          (id) => id === raw || [...remoteWatches.keys()].some((host) => historyKey(host, raw) === id)
+          (id) => id === raw || [...remoteWatches.keys()].some((host2) => historyKey(host2, raw) === id)
         );
         if (matches.length === 1) return matches[0];
-        if ([...remoteWatches.values()].some(
-          (entry) => entry.tree && Object.hasOwn(entry.tree.nodes, raw)
-        ) || observedRows.some((row) => !row.isLocal && row.threadId?.replace(/^local:/u, "") === raw))
+        if (matches.length > 1) return null;
+        const hosts = [...remoteWatches].filter(
+          ([, entry]) => entry.tree && Object.hasOwn(entry.tree.nodes, raw)
+        );
+        const sameId = observedRows.filter(
+          (row) => row.isConnected() && row.threadId?.replace(/^local:/u, "") === raw
+        );
+        if (!hosts.length) return sameId.some((row) => !row.isLocal) ? null : raw;
+        const host = hosts[0]?.[0];
+        if (hosts.length !== 1 || !host || snapshot && Object.hasOwn(snapshot.nodes, raw) || Object.hasOwn(handoffs.threads, raw) || sameId.some((row) => row.isLocal || row.hostId !== host))
           return null;
-        return raw;
+        return historyKey(host, raw);
       }
       if (active.size === 1) return [...active][0];
       return null;
@@ -2722,7 +2733,9 @@
     const headerMenuOf = (threadId) => {
       const composers = composerThreadIds();
       if (composers.size !== 1 || !composers.has(threadId)) return null;
-      const triggers = [...root.querySelectorAll(HEADER_MENU_SELECTOR)];
+      const triggers = [...root.querySelectorAll(HEADER_MENU_SELECTOR)].filter(
+        (trigger2) => !trigger2.closest(INACTIVE_VIEW_SELECTOR)
+      );
       const shown = triggers.filter((trigger2) => trigger2.getClientRects().length > 0);
       const candidates = shown.length > 0 ? shown : triggers;
       const trigger = candidates.length === 1 ? candidates[0] : void 0;
@@ -3010,7 +3023,7 @@
         const target = mutation.target instanceof view.Element ? mutation.target : mutation.target.parentElement;
         if (!target) continue;
         if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) continue;
-        if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) {
+        if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE || mutation.attributeName && VIEW_STATE_ATTRIBUTES.includes(mutation.attributeName) && (target.matches(COMPOSER_SELECTOR) || target.querySelector(COMPOSER_SELECTOR))) {
           scheduleApply();
           return;
         }
@@ -3032,6 +3045,7 @@
         ACTIVE_ATTRIBUTE2,
         TITLE_ATTRIBUTE,
         COMPOSER_THREAD_ATTRIBUTE,
+        ...VIEW_STATE_ATTRIBUTES,
         AGENT_ICON_ATTRIBUTE,
         "data-app-action-sidebar-project-collapsed",
         "data-app-action-sidebar-section-collapsed"
