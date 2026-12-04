@@ -4,17 +4,12 @@ import {
   EMPTY_HANDOFFS,
   EMPTY_MERGED_HANDOFFS,
   MAX_HANDOFF_CHAIN,
+  handedOffLabel,
+  handedOffParts,
   handoffChainKey,
   handoffChains,
-  handoffCollapseLabel,
-  handoffCollapseTooltip,
-  handoffFoldLabel,
-  handoffFoldTooltip,
   handoffMembers,
-  handoffPillDots,
-  handoffRail,
   handoffsOfTree,
-  isHandoffChainFoldable,
   mergeHandoffs,
   sameHandoffs,
   type HandoffLink,
@@ -55,6 +50,37 @@ describe("handoff chains", () => {
       "b",
       "c",
     ]);
+  });
+});
+
+describe("handoff chains by scope", () => {
+  /** a1 and a2 are children of p1, b1 a child of p2; t1 and t2 stand at the top level. */
+  const SCOPES: Record<string, string> = { a1: "p1", a2: "p1", a3: "p1", x: "p1", b1: "p2" };
+  const scopeOf = (threadId: string) => SCOPES[threadId] ?? "top";
+
+  it("never joins two siblings through a Thread at the top level or under another parent", () => {
+    const links = [
+      // a2 continues t1, which continues a1: two links that each leave p1's children.
+      link("a2", "t1", 20),
+      link("t1", "a1", 10),
+      // a3 continues b1 under p2, which continues a1.
+      link("a3", "b1", 40),
+      link("b1", "a1", 30),
+    ];
+    expect(handoffChains(links, () => true, scopeOf)).toEqual([]);
+  });
+
+  it("joins siblings, and top-level Threads, each in their own chain", () => {
+    const links = [link("a2", "a1", 20), link("t2", "t1", 10), link("a2", "t2", 30)];
+    expect(handoffChains(links, () => true, scopeOf)).toEqual([
+      ["a2", "a1"],
+      ["t2", "t1"],
+    ]);
+  });
+
+  it("still joins siblings through a sibling it leaves out, such as an archived one", () => {
+    const links = [link("x", "a1", 10), link("a3", "x", 20)];
+    expect(handoffChains(links, (id) => id !== "x", scopeOf)).toEqual([["a3", "a1"]]);
   });
 });
 
@@ -148,17 +174,6 @@ describe("handoffs in the Thread tree", () => {
   });
 });
 
-describe("the handoff rail", () => {
-  it("uses the tree guides' elbow where there is room", () => {
-    expect(handoffRail(32)).toEqual({ x: 15.5, width: 10.5 });
-  });
-
-  it("runs tighter where little space is left of the icons", () => {
-    expect(handoffRail(8, -3)).toEqual({ x: -3, width: 8 });
-    expect(handoffRail(5, 1).width).toBeGreaterThanOrEqual(4);
-  });
-});
-
 function external(
   links: ThreadLinksV1["links"],
   endpoints: ThreadLinksV1["endpoints"],
@@ -240,7 +255,7 @@ describe("merging host and external handoffs", () => {
     expect(merged.corroborated).toEqual(["origin", "step1", "step2"]);
   });
 
-  it("omits external links when either end is a child in host parents or explicitly archived", () => {
+  it("omits external links when one end is a child and the other is not, or either is explicitly archived", () => {
     const hostTree = tree({
       revision: 1,
       parents: { child: "parent" },
@@ -277,6 +292,116 @@ describe("merging host and external handoffs", () => {
     );
     expect(merged.links).toEqual([{ target: "continued", source: "parent", at: 50 }]);
     expect(merged.corroborated).toEqual(["continued", "parent"]);
+  });
+
+  /**
+   * p1 delegated a1, a2 and a3, p2 delegated b1, and b1 delegated c1: the parents of codexhost's
+   * Thread tree. t1 and t2 stand at the top level.
+   */
+  const FAMILY = {
+    revision: 1,
+    parents: { a1: "p1", a2: "p1", a3: "p1", b1: "p2", c1: "b1" },
+    nodes: Object.fromEntries(
+      ["p1", "p2", "a1", "a2", "a3", "b1", "c1", "t1", "t2"].map((id) => [id, node()]),
+    ),
+    truncated: false,
+  };
+  const ENDPOINTS = Object.fromEntries(
+    ["p1", "p2", "a1", "a2", "a3", "b1", "c1", "t1", "t2"].map((id) => [
+      id,
+      { status: "idle" as const },
+    ]),
+  );
+
+  it("keeps a handoff between two children of one parent, from either source", () => {
+    const merged = mergeHandoffs(
+      tree({ ...FAMILY, handoffs: { a2: { sourceThreadId: "a1", createdAtMs: 10 } } }),
+      external([{ target: "a3", source: "a2", createdAtMs: 20 }], ENDPOINTS),
+    );
+    expect(merged.links).toEqual([
+      { target: "a2", source: "a1", at: 10 },
+      { target: "a3", source: "a2", at: 20 },
+    ]);
+    expect(merged.corroborated).toEqual(["a1", "a2", "a3"]);
+  });
+
+  it("omits a handoff between a child and a top-level Thread, from either source", () => {
+    const merged = mergeHandoffs(
+      tree({
+        ...FAMILY,
+        handoffs: {
+          t1: { sourceThreadId: "a1", createdAtMs: 10 },
+          a2: { sourceThreadId: "t2", createdAtMs: 20 },
+        },
+      }),
+      external(
+        [
+          { target: "t2", source: "a3", createdAtMs: 30 },
+          { target: "a3", source: "t1", createdAtMs: 40 },
+        ],
+        ENDPOINTS,
+      ),
+    );
+    expect(merged).toBe(EMPTY_MERGED_HANDOFFS);
+  });
+
+  it("omits a handoff between children of two parents, a grandchild's included, from either source", () => {
+    const merged = mergeHandoffs(
+      tree({
+        ...FAMILY,
+        handoffs: {
+          b1: { sourceThreadId: "a1", createdAtMs: 10 },
+          c1: { sourceThreadId: "a2", createdAtMs: 20 },
+        },
+      }),
+      external(
+        [
+          { target: "a3", source: "b1", createdAtMs: 30 },
+          { target: "a2", source: "c1", createdAtMs: 40 },
+        ],
+        ENDPOINTS,
+      ),
+    );
+    expect(merged).toBe(EMPTY_MERGED_HANDOFFS);
+  });
+
+  it("omits a sibling link from another extension when either end is archived, or it would close a cycle", () => {
+    const merged = mergeHandoffs(
+      tree({
+        ...FAMILY,
+        nodes: { ...FAMILY.nodes, a3: node({ archived: true }) },
+        handoffs: { a2: { sourceThreadId: "a1", createdAtMs: 10 } },
+      }),
+      external(
+        [
+          { target: "a3", source: "a2", createdAtMs: 30 },
+          { target: "a1", source: "a2", createdAtMs: 20 },
+        ],
+        ENDPOINTS,
+      ),
+    );
+    expect(merged.links).toEqual([{ target: "a2", source: "a1", at: 10 }]);
+  });
+
+  it("keeps codexhost's own record of a sibling over another extension's, even one it does not draw", () => {
+    const merged = mergeHandoffs(
+      tree({
+        ...FAMILY,
+        handoffs: {
+          a2: { sourceThreadId: "a1", createdAtMs: 10 },
+          // codexhost says a3 continues b1, under another parent: not drawn, and still a3's record.
+          a3: { sourceThreadId: "b1", createdAtMs: 15 },
+        },
+      }),
+      external(
+        [
+          { target: "a2", source: "a3", createdAtMs: 50 },
+          { target: "a3", source: "a1", createdAtMs: 40 },
+        ],
+        ENDPOINTS,
+      ),
+    );
+    expect(merged.links).toEqual([{ target: "a2", source: "a1", at: 10 }]);
   });
 
   it("skips external links that would form a cycle, alone or with host links, while keeping branching links", () => {
@@ -475,58 +600,90 @@ describe("merging host and external handoffs", () => {
   });
 });
 
-describe("collapsed middle handoff pill helpers", () => {
-  it("folds only when more than 2 middle Threads sit between newest and origin", () => {
-    expect(isHandoffChainFoldable(2)).toBe(false);
-    expect(isHandoffChainFoldable(3)).toBe(false);
-    expect(isHandoffChainFoldable(4)).toBe(false);
-    expect(isHandoffChainFoldable(5)).toBe(true);
-    expect(handoffChainKey(["newest", "m1", "m2", "m3", "origin"])).toBe("origin");
+describe("the line that folds a chain's older Threads", () => {
+  const none = { pending: 0, running: 0 };
+  const quiet = { count: 1, running: 0, pending: 0, unread: 0, children: none, expanded: false };
+  const busy = { count: 5, running: 2, pending: 1, unread: 1, children: none, expanded: false };
+  const texts = (parts: { text: string }[]) => parts.map((part) => part.text);
+
+  it("names the chain by the Thread it started from", () => {
+    expect(handoffChainKey(["newest", "m1", "m2", "origin"])).toBe("origin");
   });
 
-  it("caps pill dots at 8 with overflow count while keeping running and waiting dots visible", () => {
-    expect(handoffPillDots(["running", "waiting", "idle"])).toEqual({
-      dots: ["running", "waiting", "idle"],
-      overflow: 0,
-    });
-    expect(
-      handoffPillDots(["idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle"]),
-    ).toEqual({
-      dots: ["idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle"],
-      overflow: 0,
-    });
-    expect(
-      handoffPillDots([
-        "idle",
-        "idle",
-        "idle",
-        "idle",
-        "idle",
-        "idle",
-        "idle",
-        "idle",
-        "running",
-        "waiting",
-      ]),
-    ).toEqual({
-      dots: ["idle", "idle", "idle", "idle", "idle", "idle", "running", "waiting"],
-      overflow: 2,
-    });
+  it("says how many older Threads there are, then the running, waiting and unread ones", () => {
+    expect(texts(handedOffParts(quiet, true))).toEqual(["1 个已转接会话"]);
+    expect(texts(handedOffParts(quiet, false))).toEqual(["1 handed-off session"]);
+    expect(texts(handedOffParts({ ...quiet, count: 2 }, false))).toEqual(["2 handed-off sessions"]);
+    expect(handedOffParts(busy, true)).toEqual([
+      { text: "5 个已转接会话" },
+      { text: "2 运行中", activity: "running" },
+      { text: "1 待处理", activity: "pending" },
+      { text: "1 未读", activity: "unread" },
+    ]);
+    expect(texts(handedOffParts(busy, false))).toEqual([
+      "5 handed-off sessions",
+      "2 running",
+      "1 waiting",
+      "1 unread",
+    ]);
+    // Expanded, it folds them again.
+    expect(texts(handedOffParts({ ...busy, expanded: true }, true))).toEqual(["收起已转接会话"]);
+    expect(texts(handedOffParts({ ...busy, expanded: true }, false))).toEqual([
+      "Collapse handed-off sessions",
+    ]);
   });
 
-  it("formats localized pill labels and plain-text hover tooltips", () => {
-    expect(handoffFoldLabel(3, true)).toBe("+3 个会话");
-    expect(handoffFoldLabel(3, false)).toBe("+3 Threads");
-    expect(handoffCollapseLabel(true)).toBe("收起");
-    expect(handoffCollapseLabel(false)).toBe("Collapse");
-    expect(handoffCollapseTooltip(3, true)).toBe("收起 3 个会话");
-    expect(handoffCollapseTooltip(3, false)).toBe("Collapse 3 Threads");
-    expect(
-      handoffFoldTooltip([
-        { title: "修复构建", agent: "Claude Code" },
-        { title: "Codex", agent: "Codex" },
-        { title: "方案评估", agent: "Gemini CLI" },
-      ]),
-    ).toBe("修复构建 · Claude Code\nCodex\n方案评估 · Gemini CLI");
+  it("adds what waits or runs below the older Threads, waiting first, after their own states", () => {
+    const below = { ...quiet, children: { pending: 1, running: 1 } };
+    // The Threads below lead their segment, which only the counts color.
+    expect(handedOffParts(below, true)).toEqual([
+      { text: "1 个已转接会话" },
+      { lead: "子会话 ", text: "1 待处理", activity: "pending" },
+      { text: "1 运行中", activity: "running" },
+    ]);
+    expect(handedOffParts(below, false)).toEqual([
+      { text: "1 handed-off session" },
+      { lead: "children: ", text: "1 waiting", activity: "pending" },
+      { text: "1 running", activity: "running" },
+    ]);
+    // Only what is there: no waiting one, no word for it.
+    expect(handedOffParts({ ...quiet, children: { pending: 0, running: 2 } }, true)).toEqual([
+      { text: "1 个已转接会话" },
+      { lead: "子会话 ", text: "2 运行中", activity: "running" },
+    ]);
+    // The older Threads' own states come first, the Threads below them after.
+    expect(handedOffParts({ ...busy, children: { pending: 3, running: 0 } }, false)).toEqual([
+      { text: "5 handed-off sessions" },
+      { text: "2 running", activity: "running" },
+      { text: "1 waiting", activity: "pending" },
+      { text: "1 unread", activity: "unread" },
+      { lead: "children: ", text: "3 waiting", activity: "pending" },
+    ]);
+    // Read out whole; expanded, the line says no more than before.
+    expect(handedOffLabel("计划", below, true)).toBe(
+      "计划，1 个已转接会话 · 子会话 1 待处理 · 1 运行中，展开",
+    );
+    expect(handedOffLabel("Plan", below, false)).toBe(
+      "Plan, 1 handed-off session · children: 1 waiting · 1 running, expand",
+    );
+    expect(handedOffParts({ ...below, expanded: true }, true)).toEqual([{ text: "收起已转接会话" }]);
+    expect(handedOffLabel("Plan", { ...below, expanded: true }, false)).toBe(
+      "Plan, 1 handed-off session, collapse",
+    );
+  });
+
+  it("reads out the newest Thread's title, what the line says and what a press does", () => {
+    expect(handedOffLabel("梳理现有支付接口（接续）", { ...quiet, count: 2 }, true)).toBe(
+      "梳理现有支付接口（接续），2 个已转接会话，展开",
+    );
+    expect(handedOffLabel("Plan", busy, false)).toBe(
+      "Plan, 5 handed-off sessions · 2 running · 1 waiting · 1 unread, expand",
+    );
+    expect(handedOffLabel("Plan", { ...busy, expanded: true }, false)).toBe(
+      "Plan, 5 handed-off sessions, collapse",
+    );
+    expect(handedOffLabel("计划", { ...busy, expanded: true }, true)).toBe(
+      "计划，5 个已转接会话，收起",
+    );
   });
 });

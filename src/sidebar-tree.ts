@@ -9,8 +9,9 @@ import type {
 } from "@codexhost/shared-contracts";
 import {
   EMPTY_MERGED_HANDOFFS,
+  handedOffLabel,
+  handedOffParts,
   handoffChainKey,
-  isHandoffChainFoldable,
   mergeHandoffs,
   sameHandoffs,
   type MergedHandoffSnapshot,
@@ -48,8 +49,10 @@ import { pathColorOf, type PathColor } from "./path-color.js";
 import {
   planSidebarThreadTree,
   sidebarThreadTreeBranchesBelow,
+  sidebarThreadTreeHandoffChains,
   sidebarThreadTreeWay,
   type SidebarThreadTreeActivity,
+  type SidebarThreadTreeHandoffFold,
   type SidebarThreadTreeRoot,
   type SidebarThreadTreeRowInput,
   type SidebarThreadTreeRowPlan,
@@ -59,7 +62,8 @@ import {
 
 /**
  * Shows the Threads a sidebar Thread delegated under it, as the Web sidebar tree does, and keeps
- * Threads that continue one another after a context handoff next to each other.
+ * Threads that continue one another after a context handoff next to each other, the older ones
+ * folded under the newest until the user expands them.
  *
  * The parent relation, context handoffs and Thread states come from `api.threads.watchTree`, and
  * mounted sidebar rows come from `api.sidebar.observeRows`. codexhost before 0.29.0 reports no
@@ -89,6 +93,10 @@ const MENU_SETTLE_CHECKS = 2;
 const MAX_REMEMBERED_EXPANDED = 500;
 const PLAIN: SidebarThreadTreeRowPlan = { kind: "plain" };
 export const SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
+/** The handoff chains the user expanded, by the Thread each started from. */
+export const SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY = "codexhost.sidebar-thread-tree.handoff-folds.v1";
+/** At most this many expanded handoff chains are remembered, the latest ones. */
+export const SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS = 200;
 
 export type SidebarTreeLocale = "en" | "zh-CN";
 
@@ -126,6 +134,9 @@ export function sidebarThreadTreeLabels(locale: SidebarTreeLocale): SidebarThrea
           : `${part}, open the first of ${count}, “${title}”`,
     // Desktop's own name for the menu it opens.
     actions: chinese ? "聊天操作" : "Chat actions",
+    // The same words as on the Web.
+    handedOff: (fold) => handedOffParts(fold, chinese),
+    handedOffLabel: (title, fold) => handedOffLabel(title, fold, chinese),
   };
 }
 
@@ -141,9 +152,10 @@ export interface SidebarThreadTreeOptions {
   root?: Document;
 }
 
-function readExpanded(storage: ExpandedStorage | null): Set<string> {
+/** The Thread ids saved under `key`. */
+function readIds(storage: ExpandedStorage | null, key: string): Set<string> {
   try {
-    const value: unknown = JSON.parse(storage?.getItem(SIDEBAR_THREAD_TREE_EXPANDED_KEY) ?? "[]");
+    const value: unknown = JSON.parse(storage?.getItem(key) ?? "[]");
     if (Array.isArray(value))
       return new Set(value.filter((id): id is string => typeof id === "string" && id.length > 0));
   } catch {
@@ -254,14 +266,21 @@ export function activate(
   const externalLinks = new Map<string, ThreadLinksV1>();
   /** Merged context handoffs of the latest tree and external links. */
   let handoffs: MergedHandoffSnapshot = EMPTY_MERGED_HANDOFFS;
-  /** Handoff chains whose middle Threads are expanded, kept in memory only. */
-  const expandedHandoffs = new Set<string>();
-  /** The open Thread that auto-expanded each foldable handoff chain, so manual collapse sticks. */
-  const autoExpandedHandoffs = new Map<string, string>();
+  /** The handoff chains the user expanded, remembered when Desktop opens again. */
+  const rememberedFolds = readIds(storage, SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY);
+  /**
+   * The handoff chains expanded only to show the open Thread, for this window: it is one of their
+   * older Threads, or in the tree of one.
+   */
+  const revealedFolds = new Set<string>();
+  /** The open Thread each chain was last expanded for, so the user can fold it again meanwhile. */
+  const foldsRevealedFor = new Map<string, string>();
+  const isFoldExpanded = (chainKey: string): boolean =>
+    rememberedFolds.has(chainKey) || revealedFolds.has(chainKey);
   /** Delegation times of the latest snapshot, by child Thread; none before codexhost reports them. */
   let delegationTimes: ReadonlyMap<string, number> = new Map();
   /** The Threads the user expanded, remembered when Desktop opens again. */
-  const remembered = readExpanded(storage);
+  const remembered = readIds(storage, SIDEBAR_THREAD_TREE_EXPANDED_KEY);
   /**
    * The Threads expanded only to show the open Thread. They hold for this window and are never
    * saved, so the sidebar does not stay expanded wherever the user has looked.
@@ -295,6 +314,17 @@ export function activate(
       storage?.setItem(
         SIDEBAR_THREAD_TREE_EXPANDED_KEY,
         JSON.stringify([...remembered].slice(-MAX_REMEMBERED_EXPANDED)),
+      );
+    } catch {
+      // The choice still holds for this window.
+    }
+  };
+
+  const saveFolds = (): void => {
+    try {
+      storage?.setItem(
+        SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY,
+        JSON.stringify([...rememberedFolds].slice(-SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS)),
       );
     } catch {
       // The choice still holds for this window.
@@ -479,11 +509,29 @@ export function activate(
     });
   };
 
-  const toggleHandoff = (chainKey: string): void => {
+  /**
+   * Folds or unfolds the older Threads of a handoff chain. What the user expands is remembered, a
+   * chain expanded for the open Thread included once it is folded and expanded again by hand; what
+   * the user folds is no longer expanded either way.
+   */
+  const toggleHandoff = (chainKey: string, source: Element): void => {
     if (disposed || api.signal.aborted) return;
-    if (expandedHandoffs.has(chainKey)) expandedHandoffs.delete(chainKey);
-    else expandedHandoffs.add(chainKey);
+    const item = source.closest<HTMLElement>('[role="listitem"]');
+    const motion = item ? captureSidebarThreadTreeMotion(item) : null;
+    if (isFoldExpanded(chainKey)) {
+      rememberedFolds.delete(chainKey);
+      revealedFolds.delete(chainKey);
+    } else {
+      // Added last, so the latest choices are the ones remembered.
+      rememberedFolds.add(chainKey);
+    }
+    saveFolds();
     apply();
+    if (motion) {
+      playSidebarThreadTreeMotion(motion, (overlay, viewport) =>
+        api.dom.mount(overlay, viewport, "append"),
+      );
+    }
   };
 
   // A row press only opens: on the Web it also folds the open Thread, but on Desktop the first
@@ -644,12 +692,30 @@ export function activate(
     const way = new Set(
       current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current),
     );
+    // Opening an older Thread of a handoff chain, or a Thread in its tree, expands the chain for
+    // this window, once: the user can fold it again while that Thread stays open, and it stays
+    // expanded after another Thread opens, so rows never move under the pointer.
+    for (const chain of sidebarThreadTreeHandoffChains({
+      parents,
+      threads,
+      handoffs: handoffs.links,
+    })) {
+      const chainKey = handoffChainKey(chain);
+      if (current === null || !chain.slice(1).some((threadId) => way.has(threadId))) {
+        foldsRevealedFor.delete(chainKey);
+        continue;
+      }
+      if (foldsRevealedFor.get(chainKey) === current) continue;
+      foldsRevealedFor.set(chainKey, current);
+      if (!isFoldExpanded(chainKey)) revealedFolds.add(chainKey);
+    }
     const plans = planSidebarThreadTree({
       parents,
       threads,
       rows: planned,
       expanded: isExpanded,
       handoffs: handoffs.links,
+      handoffExpanded: isFoldExpanded,
     });
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
     // nothing may be hidden for it there.
@@ -711,48 +777,22 @@ export function activate(
           : { unread: { threadId: firstUnread, title: display(firstUnread).title } }),
       };
     };
-    const seenFoldKeys = new Set<string>();
-    const foldStateOf = (
-      tree: SidebarThreadTreeRoot,
-      handoff: readonly SidebarThreadTreeRoot[],
-    ): { chainKey: string; expanded: boolean } | undefined => {
-      if (handoff.length === 0 || !isHandoffChainFoldable(handoff.length + 1)) return undefined;
-      const chainIds = [tree.threadId, ...handoff.map((unit) => unit.threadId)];
-      const chainKey = handoffChainKey(chainIds);
-      if (!seenFoldKeys.has(chainKey)) {
-        seenFoldKeys.add(chainKey);
-        const middleIds = chainIds.slice(1, -1);
-        const openInMiddle =
-          current !== null && middleIds.some((id) => id === current || way.has(id));
-        if (openInMiddle) {
-          if (autoExpandedHandoffs.get(chainKey) !== current) {
-            autoExpandedHandoffs.set(chainKey, current);
-            expandedHandoffs.add(chainKey);
-          }
-        } else {
-          autoExpandedHandoffs.delete(chainKey);
-        }
-      }
-      return { chainKey, expanded: expandedHandoffs.has(chainKey) };
-    };
     const viewOf = (
       tree: SidebarThreadTreeRoot,
       handoff: readonly SidebarThreadTreeRoot[] = [],
-    ): SidebarThreadTreeView => {
-      const handoffFold = foldStateOf(tree, handoff);
-      return {
-        ...tree,
-        nodes: tree.nodes.map((node) => ({
-          ...node,
-          ...display(node.threadId),
-          opens: opensOf(node.activity),
-        })),
-        root: display(tree.threadId),
-        opens: opensOf(tree.activity),
-        ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
-        ...(handoffFold ? { handoffFold } : {}),
-      };
-    };
+      handoffFold?: SidebarThreadTreeHandoffFold,
+    ): SidebarThreadTreeView => ({
+      ...tree,
+      nodes: tree.nodes.map((node) => ({
+        ...node,
+        ...display(node.threadId),
+        opens: opensOf(node.activity),
+      })),
+      root: display(tree.threadId),
+      opens: opensOf(tree.activity),
+      ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
+      ...(handoff.length > 0 && handoffFold ? { handoffFold } : {}),
+    });
     const locale = detectLocale(root);
     const labels = sidebarThreadTreeLabels(locale);
 
@@ -778,7 +818,14 @@ export function activate(
         setSidebarThreadTreeRowHidden(api, row.element, false);
         const render =
           plan.kind === "root" ? renderSidebarThreadTreeRoot : renderSidebarThreadTreeVirtual;
-        render(api, row.element, viewOf(plan.tree, plan.handoff), labels, handlers, locale);
+        render(
+          api,
+          row.element,
+          viewOf(plan.tree, plan.handoff, plan.handoffFold),
+          labels,
+          handlers,
+          locale,
+        );
         continue;
       }
       clearSidebarThreadTreeRow(api, row.element);

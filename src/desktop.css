@@ -4,9 +4,10 @@
  * It follows the Web sidebar tree: the icon of a row with children turns into a chevron on
  * hover or keyboard focus, a collapsed row carries a one-line summary inside its own block, and
  * expanded children hang from rounded elbow guides 24px per level. Threads joined by a context
- * handoff share a rail on their left in the same line. Colors come from Desktop's tokens through
- * var(--token, fallback). Row metrics (height, radius, icon and title columns) are measured from
- * the native rows at runtime and passed in as --cxh-* custom properties.
+ * handoff stand at their own level, the older ones folded under a line below the newest one and
+ * set behind it while they show. Colors come from Desktop's tokens through var(--token,
+ * fallback). Row metrics (height, radius, icon and title columns) are measured from the native
+ * rows at runtime and passed in as --cxh-* custom properties.
  *
  * Native elements only respond to host-managed markers (data-cx-sidebar-thread-tree-*).
  */
@@ -247,16 +248,16 @@ button.cxh-tree-identity::after {
   outline-offset: 1px;
 }
 
-.cxh-tree-summary [data-activity="running"] {
+:is(.cxh-tree-summary, .cxh-tree-handoff-summary) [data-activity="running"] {
   color: color-mix(in srgb, var(--color-text-accent, #0285ff), var(--color-text-success, #00a240));
 }
 
-.cxh-tree-summary [data-activity="pending"] {
+:is(.cxh-tree-summary, .cxh-tree-handoff-summary) [data-activity="pending"] {
   color: var(--color-text-warning, #e25507);
 }
 
 /* As the Web summary colors its unread count. */
-.cxh-tree-summary [data-activity="unread"] {
+:is(.cxh-tree-summary, .cxh-tree-handoff-summary) [data-activity="unread"] {
   color: var(--color-text-accent, #0285ff);
 }
 
@@ -570,275 +571,65 @@ button.cxh-tree-identity {
 }
 
 /*
- * Handoff rail. Threads that continue one another after a context handoff stand next to each
- * other at their own level, joined on their left by the tree guides' line. Every handoff is a
- * segment of its own, from the Thread that gave its context to the one that received it, the one
- * above it: it leaves the giving Thread's icon with the guides' elbow, runs up, and turns level
- * into the receiving Thread's icon, ending in a small filled arrowhead a shade darker than the
- * line. A Thread in the middle of a chain ends one segment and starts the next: they meet its
- * icon a little below and a little above its middle, and the line breaks between them, so a chain
- * reads as one handoff after another. --cxh-rail-x and --cxh-rail-w place the rail left of the
- * icon column.
+ * Handoff groups. Threads that continue one another after a context handoff stand next to each
+ * other at their own level, the one that received context most recently first: at the top level,
+ * or among the children of one parent, on its guides as any child. The newest Thread's own
+ * summary or children come first, then a line in the look of a summary line that says how many
+ * older Threads the chain has; a press on it shows them, after it, and it then folds them again.
  */
-.cxh-tree-handoff {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: var(--cxh-gap, 0px);
-  margin-top: var(--cxh-gap, 0px);
-}
-
-.cxh-tree-virtual[data-handoff] {
+.cxh-tree-handoff,
+.cxh-tree-virtual {
   display: flex;
   flex-direction: column;
   gap: var(--cxh-gap, 0px);
 }
 
-.cxh-tree-summary-line[data-handoff-head] {
-  position: relative;
-}
-
-:is(.cxh-tree-summary-line, .cxh-tree-children, .cxh-tree-handoff)[data-handoff-head]::after,
-.cxh-tree-branch[data-handoff]::after,
-.cxh-tree-handoff-fold::after {
-  --cxh-rail-line: var(
-    --color-border-heavy,
-    var(--color-border, color-mix(in srgb, currentColor 18%, transparent))
-  );
-  --cxh-rail-arrow: var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent));
-  content: "";
-  position: absolute;
-  inset-inline-start: var(--cxh-rail-x, 15.5px);
-  width: var(--cxh-rail-w, 10.5px);
-  pointer-events: none;
-  z-index: 1;
-  background: var(--cxh-rail-line);
-}
-
-/*
- * Into the first Thread's icon: the end of the segment from the Thread below, turned level with
- * the arrowhead, then the line down. The box starts 2px above the icon's middle, where the
- * arrowhead needs room, and a patch of the darker color behind that corner colors the arrowhead.
- */
-:is(.cxh-tree-summary-line, .cxh-tree-children, .cxh-tree-handoff)[data-handoff-head]::after,
-.cxh-tree-branch[data-handoff="first"]::after {
-  background:
-    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0 top 0 / 5px 5px
-      no-repeat,
-    var(--cxh-rail-line);
-  mask:
-    linear-gradient(transparent 10px, black 0) 0 0 / 1px 100% no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
-      0 0 / 100% 10px no-repeat;
-}
-
-/* A native first row: the summary line follows it directly, the children and the rest a gap later. */
-.cxh-tree-summary-line[data-handoff-head]::after {
-  top: calc(var(--cxh-row-h, 30px) / -2 - 2px);
-  bottom: calc(-1 * var(--cxh-gap, 0px));
-}
-
-.cxh-tree-children[data-handoff-head]::after {
-  top: calc(-1 * (var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px)) - 2px);
-  bottom: calc(-1 * var(--cxh-gap, 0px));
-}
-
-.cxh-tree-handoff[data-handoff-head]::after {
-  top: calc(-1 * (var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px)) - 2px);
-  height: calc(var(--cxh-row-h, 30px) / 2 + var(--cxh-gap, 0px) + 2px);
-}
-
-.cxh-tree-branch[data-handoff="first"]::after {
-  top: calc(var(--cxh-icon-cy) - 2px);
-  bottom: calc(-1 * var(--cxh-gap, 0px));
-}
-
-/* Every later Thread hangs off the line. */
-.cxh-tree-branch:is([data-handoff="middle"], [data-handoff="last"])::after {
-  top: 0;
-  bottom: calc(-1 * var(--cxh-gap, 0px));
-}
-
-/*
- * A Thread in the middle ends the segment from the Thread below, entering its icon 3px under the
- * middle with the arrowhead, and starts the segment up to the Thread above, leaving its icon 3px
- * over the middle with the guides' elbow. The line stops at both, so it does not run past the
- * icon from one segment into the other.
- */
-.cxh-tree-branch[data-handoff="middle"]::after {
-  background:
-    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0
-      top calc(var(--cxh-icon-cy) + 3px - 2px) / 5px 5px no-repeat,
-    var(--cxh-rail-line);
-  mask:
-    linear-gradient(black, black) 0 0 / 1px calc(var(--cxh-icon-cy) - 3px - 8px) no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
-      0 calc(var(--cxh-icon-cy) - 3px - 8px) / 100% 8px no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
-      0 calc(var(--cxh-icon-cy) + 3px - 2px) / 100% 10px no-repeat,
-    linear-gradient(black, black) 0 calc(var(--cxh-icon-cy) + 3px + 8px) / 1px 100% no-repeat;
-}
-
-/* The last Thread, where the chain started, received none: the line ends at its icon. */
-.cxh-tree-branch[data-handoff="last"]::after {
-  bottom: calc(100% - var(--cxh-icon-cy));
-  mask:
-    linear-gradient(black, black) 0 0 / 1px calc(100% - 8px) no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
-      0 calc(var(--cxh-icon-cy) - 8px) / 100% 8px no-repeat;
-}
-
-/*
- * Collapsed middle handoffs pill (and its "Collapse" control once expanded): one row high,
- * hanging on the chain's rail. While collapsed, the pill acts as a middle member of the chain:
- * the segment from the origin enters it with an arrowhead, and a new segment leaves it upward to
- * the newest Thread. Once expanded, the "Collapse" row sits beside a plain vertical rail line.
- * Status dots reuse the sidebar's own status colors.
- */
 .cxh-tree-handoff-fold {
-  position: relative;
   box-sizing: border-box;
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  height: var(--cxh-row-h, 30px);
-  --cxh-icon-cy: calc(var(--cxh-row-h, 30px) / 2);
-  padding-inline-start: var(--cxh-icon-left, 32px);
+  padding-block: 0 2px;
   padding-inline-end: var(--cxh-row-pad-end, 5px);
 }
 
-.cxh-tree-handoff-fold::after {
-  top: 0;
-  bottom: calc(-1 * var(--cxh-gap, 0px));
-}
-
-.cxh-tree-handoff-fold[data-expanded="false"]::after {
-  background:
-    linear-gradient(var(--cxh-rail-arrow), var(--cxh-rail-arrow)) right 0
-      top calc(var(--cxh-icon-cy) + 3px - 2px) / 5px 5px no-repeat,
-    var(--cxh-rail-line);
-  mask:
-    linear-gradient(black, black) 0 0 / 1px calc(var(--cxh-icon-cy) - 3px - 8px) no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
-      0 calc(var(--cxh-icon-cy) - 3px - 8px) / 100% 8px no-repeat,
-    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 10" preserveAspectRatio="none"><path d="M.5 10V6.5Q.5 2.5 4.5 2.5H6.6" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/><path d="M10.7 2.5L6.2 .2V4.8Z" fill="black"/></svg>')
-      0 calc(var(--cxh-icon-cy) + 3px - 2px) / 100% 10px no-repeat,
-    linear-gradient(black, black) 0 calc(var(--cxh-icon-cy) + 3px + 8px) / 1px 100% no-repeat;
-}
-
-.cxh-tree-handoff-fold[data-expanded="true"]::after {
-  background: linear-gradient(var(--cxh-rail-line), var(--cxh-rail-line)) 0 0 / 1px 100% no-repeat;
-}
-
-.cxh-handoff-pill {
+.cxh-tree-handoff-summary {
   all: unset;
+  /* all: unset would inherit a pointer-events: none from around the line. */
   pointer-events: auto;
+  position: relative;
   box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
+  display: block;
+  width: calc(100% - var(--cxh-summary-start, 46px) - var(--cxh-indent, 0px));
   min-width: 0;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 9999px;
-  border: 1px solid var(--color-border, color-mix(in srgb, currentColor 16%, transparent));
-  background: color-mix(in srgb, var(--color-text-primary, currentColor) 4%, transparent);
+  margin-inline-start: calc(var(--cxh-summary-start, 46px) + var(--cxh-indent, 0px));
+  padding: 2px 8px;
+  border-radius: 6px;
   color: var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent));
   font-size: 11px;
   line-height: 18px;
+  text-align: start;
+  overflow-wrap: anywhere;
   cursor: var(--cursor-interaction, pointer);
-  user-select: none;
-  -webkit-user-select: none;
 }
 
-.cxh-handoff-pill:hover {
-  color: var(--color-text-primary, currentColor);
-  background: var(
-    --color-background-secondary-ghost-hover,
-    color-mix(in srgb, currentColor 10%, transparent)
-  );
+@media (hover: hover) and (pointer: fine) {
+  .cxh-tree-handoff-summary:hover {
+    background: color-mix(in srgb, var(--color-text-primary, currentColor) 4%, transparent);
+  }
 }
 
-.cxh-handoff-pill:focus-visible {
+.cxh-tree-handoff-summary:focus-visible {
   outline: 2px solid var(--color-ring, Highlight);
-  outline-offset: 1px;
-}
-
-.cxh-handoff-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex: none;
-}
-
-.cxh-handoff-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 9999px;
-  flex: none;
-  background: color-mix(
-    in srgb,
-    var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent)) 75%,
-    transparent
-  );
-}
-
-.cxh-handoff-dot[data-dot-state="running"] {
-  background: color-mix(in srgb, var(--color-text-accent, #0285ff), var(--color-text-success, #00a240));
-  animation: cxh-handoff-dot-breathe 2s ease-in-out infinite;
-  animation-delay: calc(var(--cxh-dot-i, 0) * 180ms);
-}
-
-.cxh-handoff-dot[data-dot-state="waiting"] {
-  background: var(--color-text-warning, #e25507);
-}
-
-.cxh-handoff-dots-more {
-  font-size: 10px;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  margin-inline-start: 1px;
-}
-
-.cxh-handoff-pill-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.cxh-handoff-pill-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 8px;
-  height: 8px;
-  flex: none;
-}
-
-.cxh-handoff-pill-chevron::before {
-  content: "";
-  width: 5px;
-  height: 5px;
-  border-right: 1.25px solid currentColor;
-  border-bottom: 1.25px solid currentColor;
-  transform: translateY(-1px) rotate(45deg);
-}
-
-.cxh-handoff-pill[aria-expanded="true"] > .cxh-handoff-pill-chevron::before {
-  transform: translateY(1px) rotate(-135deg);
+  outline-offset: -2px;
 }
 
 /*
- * The Threads the first one continues stand behind it: their titles take the secondary text
- * color, so the Thread in use reads first. Not while one is running, waiting, unread or open, and
- * not under the pointer or keyboard focus, on its row or on the summary line under it, which is
- * part of the row's block and turns its icon into the arrow as the row does. Only the title
- * changes; the icon and the mark keep their colors.
+ * The older Threads of a chain stand behind the newest one: their titles take the tertiary text
+ * color and their agent icons fade to 0.45, so the Thread in use reads first, on a dark theme too.
+ * Not while one is running, waiting, unread or open, and not under the pointer or keyboard focus,
+ * on its row or on the summary line under it, which is part of the row's block and turns its icon
+ * into the arrow as the row does. Its state mark keeps its color; its own tree and summary are as
+ * any other.
  */
-.cxh-tree-branch:is([data-handoff="middle"], [data-handoff="last"]):not(
-    :has(> .cxh-tree-summary-line:is(:hover, :focus-within))
-  )
+.cxh-tree-branch[data-handed-off]:not(:has(> .cxh-tree-summary-line:is(:hover, :focus-within)))
   > .cxh-tree-row:not(
     :hover,
     :focus-within,
@@ -852,7 +643,25 @@ button.cxh-tree-identity {
     )
   )
   > .cxh-tree-title {
-  color: var(--color-text-secondary, color-mix(in srgb, currentColor 75%, transparent));
+  color: var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent));
+}
+
+.cxh-tree-branch[data-handed-off]:not(:has(> .cxh-tree-summary-line:is(:hover, :focus-within)))
+  > .cxh-tree-row:not(
+    :hover,
+    :focus-within,
+    [aria-current="page"],
+    :has(
+      > .cxh-tree-status:is(
+        [data-status="running"],
+        [data-status="pending"],
+        [data-status="unread"]
+      )
+    )
+  )
+  > .cxh-tree-identity
+  > :not(.cxh-tree-chevron) {
+  opacity: 0.45;
 }
 
 /* A tree drawn in place of a member's row hides that native row. */
@@ -871,26 +680,8 @@ button.cxh-tree-identity {
   }
 }
 
-@keyframes cxh-handoff-dot-breathe {
-  0%,
-  100% {
-    opacity: 0.4;
-    transform: scale(0.9);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.08);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .cxh-tree-status[data-status="running"] > svg {
     animation: none;
-  }
-
-  .cxh-handoff-dot[data-dot-state="running"] {
-    animation: none;
-    opacity: 1;
-    transform: none;
   }
 }

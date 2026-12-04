@@ -5,7 +5,7 @@
  * old one. codexhost 0.29.0 and later report those links in the Thread tree that both surfaces
  * already watch (`api.threads.watchTree`), with both Threads of every link among the tree's
  * nodes. Here they become chains of Threads that the sidebar keeps next to each other, at their
- * own level, joined by a rail on their side.
+ * own level, the older ones folded under a line below the newest one.
  */
 import type { ThreadTreeSnapshot, ThreadTreeStatus } from "@codexhost/shared-contracts";
 import {
@@ -61,27 +61,6 @@ export const EMPTY_MERGED_HANDOFFS: MergedHandoffSnapshot = {
 
 /** At most this many Threads are joined in one chain; longer chains keep their newest Threads. */
 export const MAX_HANDOFF_CHAIN = 16;
-
-/** Maximum middle Threads shown individually between the newest and origin before folding into a pill. */
-export const MAX_VISIBLE_MIDDLE_HANDOFFS = 2;
-
-/** Maximum status dots drawn on a collapsed handoff pill before showing an overflow count. */
-export const MAX_HANDOFF_PILL_DOTS = 8;
-
-export type HandoffDotState = "idle" | "running" | "waiting";
-
-export interface HandoffFoldSummaryItem {
-  threadId: string;
-  title: string;
-  agent: string;
-  dot: HandoffDotState;
-}
-
-export interface HandoffPillDots {
-  dots: HandoffDotState[];
-  /** Number of folded Threads beyond `MAX_HANDOFF_PILL_DOTS`; 0 when all fit. */
-  overflow: number;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -141,11 +120,20 @@ function infoOfEndpoint(endpoint: Record<string, unknown>): HandoffThreadInfo {
   return info;
 }
 
-function isChildInTree(tree: ThreadTreeSnapshot | undefined, threadId: string): boolean {
+/** The Thread's parent in the Thread tree; none for a Thread at the top level. */
+function parentInTree(tree: ThreadTreeSnapshot | undefined, threadId: string): string | undefined {
   const parents: unknown = tree?.parents;
-  if (!isRecord(parents) || !Object.hasOwn(parents, threadId)) return false;
+  if (!isRecord(parents) || !Object.hasOwn(parents, threadId)) return undefined;
   const parent = parents[threadId];
-  return typeof parent === "string" && parent.trim().length > 0;
+  return typeof parent === "string" && parent.trim().length > 0 ? parent : undefined;
+}
+
+/**
+ * Whether two Threads stand at the same level of the Thread tree, where the sidebar can show them
+ * next to each other: both at the top level, or both children of one parent.
+ */
+function sameLevel(tree: ThreadTreeSnapshot | undefined, left: string, right: string): boolean {
+  return parentInTree(tree, left) === parentInTree(tree, right);
 }
 
 function isArchivedInTree(tree: ThreadTreeSnapshot | undefined, threadId: string): boolean {
@@ -229,26 +217,31 @@ function preferEndpoint(
  * Merges host handoffs from `tree` with validated external handoff snapshots from one or more
  * providers.
  *
- * Host links win on the same `target`. When multiple providers report the same `target`, the newer
+ * Only links between two Threads at the same level are kept, from either source: two top-level
+ * Threads, or two children of one parent in `tree.parents`. A link between a child and a top-level
+ * Thread, or between children of two parents, is omitted. Host links win on the same `target`,
+ * even one that is omitted. When multiple providers report the same `target`, the newer
  * `createdAtMs` wins (breaking ties by lexicographically smaller `source`, then smaller
  * `provider`). External links may connect Threads absent from `tree.nodes`, are omitted when
- * either end is a child in `tree.parents` or explicitly marked `archived` in `tree.nodes`, and are
- * skipped when adding them would form a cycle. Endpoint metadata and status use host `tree.nodes`
- * when present and fall back to external endpoints for absent Threads.
+ * either end is explicitly marked `archived` in `tree.nodes`, and are skipped when adding them
+ * would form a cycle. Endpoint metadata and status use host `tree.nodes` when present and fall
+ * back to external endpoints for absent Threads.
  */
 export function mergeHandoffs(
   tree: ThreadTreeSnapshot | undefined,
   external?: ThreadLinksV1 | Iterable<ThreadLinksV1>,
 ): MergedHandoffSnapshot {
-  const hostLinks = hostLinksOfTree(tree);
   const hostTargets = new Set<string>();
   const sourceOf = new Map<string, string>();
-  for (const link of hostLinks) {
+  const links: HandoffLink[] = [];
+  for (const link of hostLinksOfTree(tree)) {
+    // codexhost's own record of where a Thread's context came from stands, shown or not.
     hostTargets.add(link.target);
+    if (!sameLevel(tree, link.target, link.source)) continue;
     sourceOf.set(link.target, link.source);
+    links.push(link);
   }
 
-  const links: HandoffLink[] = [...hostLinks];
   const snapshots = externalSnapshotsOf(external);
   const winningEndpoints = new Map<
     string,
@@ -306,7 +299,7 @@ export function mergeHandoffs(
     for (const { link, provider, sourceEndpoint, targetEndpoint } of ordered) {
       const { target, source, createdAtMs } = link;
       if (hostTargets.has(target)) continue;
-      if (isChildInTree(tree, target) || isChildInTree(tree, source)) continue;
+      if (!sameLevel(tree, target, source)) continue;
       if (isArchivedInTree(tree, target) || isArchivedInTree(tree, source)) continue;
       if (reaches(sourceOf, source, target)) continue;
       sourceOf.set(target, source);
@@ -374,10 +367,15 @@ export function handoffMembers(links: readonly HandoffLink[]): Set<string> {
  * most recently first, the Thread the chain started from last. A chain stays joined through
  * Threads `include` leaves out, such as an archived Thread between two shown ones. Chains of
  * fewer than two included Threads are left out.
+ *
+ * With `scopeOf`, chains are made within each scope, from the links whose ends share it, such as
+ * the top level (`undefined`) and the children of each parent: two siblings are never joined
+ * through a Thread at the top level or under another parent.
  */
 export function handoffChains(
   links: readonly HandoffLink[],
   include: (threadId: string) => boolean,
+  scopeOf?: (threadId: string) => string | undefined,
 ): string[][] {
   const parent = new Map<string, string>();
   const find = (id: string): string => {
@@ -394,6 +392,7 @@ export function handoffChains(
   };
   const arrival = new Map<string, number>();
   for (const { target, source, at } of links) {
+    if (scopeOf && scopeOf(target) !== scopeOf(source)) continue;
     if (!parent.has(target)) parent.set(target, target);
     if (!parent.has(source)) parent.set(source, source);
     const a = find(target);
@@ -424,82 +423,100 @@ export function handoffChains(
   return chains;
 }
 
-/** The tree guides' elbow: 10.5px wide, ending 6px before the icon it points at. */
-export const RAIL_ELBOW_PX = 10.5;
-export const RAIL_GAP_PX = 6;
-const RAIL_MIN_GAP_PX = 3;
-const RAIL_MIN_ELBOW_PX = 4;
-
-/**
- * Where the handoff rail runs, from the left of the icon column (`iconLeft`) and the first
- * position that is still drawn (`minX`): the tree guides' elbow where there is room, tighter
- * where the sidebar leaves little space beside the icons.
- */
-export function handoffRail(iconLeft: number, minX = 1): { x: number; width: number } {
-  let gap = RAIL_GAP_PX;
-  let x = iconLeft - gap - RAIL_ELBOW_PX;
-  if (x < minX) {
-    gap = Math.max(RAIL_MIN_GAP_PX, iconLeft - minX - RAIL_ELBOW_PX);
-    x = Math.max(minX, iconLeft - gap - RAIL_ELBOW_PX);
-  }
-  const width = Math.max(RAIL_MIN_ELBOW_PX, iconLeft - gap - x);
-  return { x: Math.round(x * 2) / 2, width: Math.round(width * 2) / 2 };
-}
-
-/** Stable in-memory key for a handoff chain: the Thread where the chain started. */
+/** Stable key for a handoff chain: the Thread where the chain started. */
 export function handoffChainKey(chain: readonly string[]): string {
   return chain[chain.length - 1] ?? "";
 }
 
-/** Whether a display-order chain has more than 2 middle Threads and folds into a pill. */
-export function isHandoffChainFoldable(length: number): boolean {
-  return length > MAX_VISIBLE_MIDDLE_HANDOFFS + 2;
+/** What the line under the newest Thread of a handoff chain counts of its older Threads. */
+export interface HandedOffCounts {
+  /** The older Threads, which handed their context on. */
+  count: number;
+  /** How many of them run, wait for the user, or are unread. */
+  running: number;
+  pending: number;
+  unread: number;
+  /**
+   * How many Threads below them wait for the user or run: every Thread their parents lead down
+   * to, as the summary line of each counts them, without an archived or deleted Thread or what is
+   * below it. Unread ones are left out: Web cannot tell of a Thread it does not show.
+   */
+  children: { pending: number; running: number };
+}
+
+/** A segment of that line; one that counts a state says which. */
+export interface HandedOffPart {
+  /** Words before the segment's count that no state colors, as the Threads below lead theirs. */
+  lead?: string;
+  text: string;
+  activity?: "running" | "pending" | "unread";
+}
+
+/** Between the segments of the line, as between those of a summary line. */
+export const HANDED_OFF_SEPARATOR = " · ";
+
+function handedOffCount(count: number, chinese: boolean): string {
+  return chinese
+    ? `${String(count)} 个已转接会话`
+    : `${String(count)} handed-off session${count === 1 ? "" : "s"}`;
 }
 
 /**
- * Picks up to 8 status dots for a collapsed pill in display order. When more than 8 Threads are
- * folded, waiting and running Threads keep a dot before idle ones so live activity stays visible.
+ * The line under the newest Thread of a handoff chain, on Desktop and Web alike. Collapsed, it
+ * says how many older Threads it folds, then how many of them run, wait for the user or are
+ * unread, in the order of a group chat's line, then how many Threads below them wait or run, the
+ * waiting first, as a summary line puts the most urgent first; expanded, that it collapses them.
  */
-export function handoffPillDots(states: readonly HandoffDotState[]): HandoffPillDots {
-  if (states.length <= MAX_HANDOFF_PILL_DOTS) {
-    return { dots: [...states], overflow: 0 };
-  }
-  const picked = new Set<number>();
-  for (const target of ["waiting", "running", "idle"] as const) {
-    for (let index = 0; index < states.length && picked.size < MAX_HANDOFF_PILL_DOTS; index += 1) {
-      if (states[index] === target) picked.add(index);
-    }
-  }
-  const dots = [...picked]
-    .sort((left, right) => left - right)
-    .map((index) => states[index] ?? "idle");
-  return { dots, overflow: states.length - MAX_HANDOFF_PILL_DOTS };
+export function handedOffParts(
+  fold: HandedOffCounts & { expanded: boolean },
+  chinese: boolean,
+): HandedOffPart[] {
+  if (fold.expanded) return [{ text: chinese ? "收起已转接会话" : "Collapse handed-off sessions" }];
+  const parts: HandedOffPart[] = [{ text: handedOffCount(fold.count, chinese) }];
+  if (fold.running > 0)
+    parts.push({
+      text: chinese ? `${String(fold.running)} 运行中` : `${String(fold.running)} running`,
+      activity: "running",
+    });
+  if (fold.pending > 0)
+    parts.push({
+      text: chinese ? `${String(fold.pending)} 待处理` : `${String(fold.pending)} waiting`,
+      activity: "pending",
+    });
+  if (fold.unread > 0)
+    parts.push({
+      text: chinese ? `${String(fold.unread)} 未读` : `${String(fold.unread)} unread`,
+      activity: "unread",
+    });
+  const below: HandedOffPart[] = [];
+  const { pending, running } = fold.children;
+  if (pending > 0)
+    below.push({
+      text: chinese ? `${String(pending)} 待处理` : `${String(pending)} waiting`,
+      activity: "pending",
+    });
+  if (running > 0)
+    below.push({
+      text: chinese ? `${String(running)} 运行中` : `${String(running)} running`,
+      activity: "running",
+    });
+  const [first, ...rest] = below;
+  if (first) parts.push({ lead: chinese ? "子会话 " : "children: ", ...first }, ...rest);
+  return parts;
 }
 
-/** Plain-text hover tooltip listing each folded Thread's title and agent, one per line. */
-export function handoffFoldTooltip(
-  items: readonly Pick<HandoffFoldSummaryItem, "title" | "agent">[],
+/** What that line reads out: the newest Thread's title, what the line says, what a press does. */
+export function handedOffLabel(
+  title: string,
+  fold: HandedOffCounts & { expanded: boolean },
+  chinese: boolean,
 ): string {
-  return items
-    .map(({ title, agent }) => {
-      const cleanTitle = title.trim();
-      const cleanAgent = agent.trim();
-      if (cleanTitle && cleanAgent && cleanTitle !== cleanAgent)
-        return `${cleanTitle} · ${cleanAgent}`;
-      return cleanTitle || cleanAgent;
-    })
-    .filter(Boolean)
-    .join("\n");
-}
-
-export function handoffFoldLabel(count: number, chinese: boolean): string {
-  return chinese ? `+${String(count)} 个会话` : `+${String(count)} Threads`;
-}
-
-export function handoffCollapseLabel(chinese: boolean): string {
-  return chinese ? "收起" : "Collapse";
-}
-
-export function handoffCollapseTooltip(count: number, chinese: boolean): string {
-  return chinese ? `收起 ${String(count)} 个会话` : `Collapse ${String(count)} Threads`;
+  const said = fold.expanded
+    ? handedOffCount(fold.count, chinese)
+    : handedOffParts(fold, chinese)
+        .map((part) => `${part.lead ?? ""}${part.text}`)
+        .join(HANDED_OFF_SEPARATOR);
+  return chinese
+    ? `${title}，${said}，${fold.expanded ? "收起" : "展开"}`
+    : `${title}, ${said}, ${fold.expanded ? "collapse" : "expand"}`;
 }

@@ -1,14 +1,5 @@
 import type { DesktopExtensionApiV1 } from "@codexhost/shared-contracts";
-import {
-  handoffCollapseLabel,
-  handoffCollapseTooltip,
-  handoffFoldLabel,
-  handoffFoldTooltip,
-  handoffPillDots,
-  handoffRail,
-  isHandoffChainFoldable,
-  type HandoffDotState,
-} from "./handoff.js";
+import { HANDED_OFF_SEPARATOR, type HandedOffPart } from "./handoff.js";
 import { SIDEBAR_TREE_MOTION_ATTRIBUTE, cancelSidebarThreadTreeMotion } from "./motion.js";
 import {
   PATH_COLORS,
@@ -19,6 +10,7 @@ import {
 import {
   SIDEBAR_THREAD_TREE_MAX_INDENT_DEPTH,
   type SidebarThreadTreeActivity,
+  type SidebarThreadTreeHandoffFold,
   type SidebarThreadTreeNode,
   type SidebarThreadTreeRoot,
   type SidebarThreadTreeStatus,
@@ -37,8 +29,10 @@ import {
  *
  * A handoff group adds the trees of the Threads the first one continues, at its level: after the
  * first tree in a native root's listitem, or after it in the tree drawn in place of a member's
- * row. Their rail is drawn by `desktop.css` from `data-handoff` attributes on the elements it
- * passes, as the tree guides are.
+ * row. A line under the first tree folds them, and while they show it folds them again; their
+ * titles and icons are set behind by `desktop.css`, from a mark on their branches. A chain of
+ * handoffs among the children of one parent is drawn the same way, in that parent's group of
+ * children, its line in the branch of its newest Thread.
  */
 
 export const SIDEBAR_TREE_TOGGLE_CLASS = "cxh-tree-toggle";
@@ -58,7 +52,9 @@ export const SIDEBAR_TREE_VIRTUAL_CLASS = "cxh-tree-virtual";
 export const SIDEBAR_TREE_ACTIONS_CLASS = "cxh-tree-actions";
 export const SIDEBAR_TREE_ACTION_CLASS = "cxh-tree-action";
 export const SIDEBAR_TREE_HANDOFF_CLASS = "cxh-tree-handoff";
+/** The line under the newest Thread of a handoff chain, and its button. */
 export const SIDEBAR_TREE_HANDOFF_FOLD_CLASS = "cxh-tree-handoff-fold";
+export const SIDEBAR_TREE_HANDOFF_SUMMARY_CLASS = "cxh-tree-handoff-summary";
 
 /** Each level indents children by the Web tree's 24px. */
 export const SIDEBAR_TREE_INDENT_PX = 24;
@@ -84,12 +80,13 @@ export const SIDEBAR_TREE_MENU_ATTRIBUTE = "data-codexhost-sidebar-tree-menu";
 export const SIDEBAR_TREE_KEY_ATTRIBUTE = "data-codexhost-sidebar-tree-key";
 /** The trees that follow a native root's own tree in its handoff group. */
 export const SIDEBAR_TREE_HANDOFF_ATTRIBUTE = "data-codexhost-sidebar-tree-handoff";
-/** The button that expands or collapses the middle Threads of a long handoff chain. */
-export const SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE = "data-codexhost-sidebar-tree-handoff-fold";
-/** Where an element sits on the handoff rail: `first`, `middle` or `last`. */
-export const SIDEBAR_TREE_RAIL_ATTRIBUTE = "data-handoff";
-/** The element after a native root row, which starts the rail at that row's icon. */
-export const SIDEBAR_TREE_RAIL_HEAD_ATTRIBUTE = "data-handoff-head";
+/**
+ * The button that folds or unfolds the older Threads of a handoff chain, by the Thread the chain
+ * started from.
+ */
+export const SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE = "data-handoff-fold";
+/** On the branch of an older Thread of a handoff chain, which `desktop.css` sets behind. */
+export const SIDEBAR_TREE_HANDED_OFF_ATTRIBUTE = "data-handed-off";
 /**
  * Where the way from the open Thread's tree's root down to the open Thread runs, for the guides
  * drawn at full strength along it: on a branch it passes on its way down, `pass`; on the branch it
@@ -179,11 +176,6 @@ export interface SidebarThreadTreeSummaryTargets {
 export type SidebarThreadTreeNodeView = SidebarThreadTreeNode &
   SidebarThreadTreeDisplay & { opens?: SidebarThreadTreeSummaryTargets };
 
-export interface SidebarThreadTreeHandoffFold {
-  chainKey: string;
-  expanded: boolean;
-}
-
 export interface SidebarThreadTreeView extends Omit<SidebarThreadTreeRoot, "nodes"> {
   nodes: SidebarThreadTreeNodeView[];
   /** The root as a codexhost row, used when the tree stands in for another member's row. */
@@ -192,7 +184,7 @@ export interface SidebarThreadTreeView extends Omit<SidebarThreadTreeRoot, "node
   opens?: SidebarThreadTreeSummaryTargets;
   /** The trees of the Threads this one continues after context handoffs, in display order. */
   handoff?: SidebarThreadTreeView[];
-  /** Fold state of middle handoff Threads when the chain has more than 2 middle entries. */
+  /** Whether those trees show under this one's own, and what they hold. */
   handoffFold?: SidebarThreadTreeHandoffFold;
 }
 
@@ -217,6 +209,10 @@ export interface SidebarThreadTreeLabels {
   openFirst(part: string, title: string, count: number): string;
   /** The button that opens Desktop's own menu of a Thread without a Desktop row. */
   actions: string;
+  /** The segments of the line under the newest Thread of a handoff chain. */
+  handedOff(fold: SidebarThreadTreeHandoffFold): HandedOffPart[];
+  /** What that line reads out, from the newest Thread's title. */
+  handedOffLabel(title: string, fold: SidebarThreadTreeHandoffFold): string;
 }
 
 export interface SidebarThreadTreeHandlers {
@@ -238,7 +234,7 @@ export interface SidebarThreadTreeHandlers {
    * started in a folder that is not a project: the menu Desktop shows for the open Thread.
    */
   menu(threadId: string, source: Element): void;
-  /** Expands or collapses the folded middle Threads of a long handoff chain. */
+  /** Folds or unfolds the older Threads of a handoff chain, by the Thread it started from. */
   toggleHandoff?(chainKey: string, source: Element): void;
 }
 
@@ -583,10 +579,6 @@ function applyMetrics(element: HTMLElement, metrics: TreeMetrics): void {
   setVariable(element, "--cxh-title-color", metrics.titleColor);
   // The summary text starts under the title, as in the Web sidebar.
   setVariable(element, "--cxh-summary-start", `${String(Math.max(0, metrics.titleLeft - 8))}px`);
-  // The handoff rail runs left of the icon column, with the tree guides' elbow where it fits.
-  const rail = handoffRail(metrics.iconLeft);
-  setVariable(element, "--cxh-rail-x", `${String(rail.x)}px`);
-  setVariable(element, "--cxh-rail-w", `${String(rail.width)}px`);
 }
 
 function indentOf(depth: number): string {
@@ -876,7 +868,43 @@ function childrenGroup(ownerDocument: Document, parentDepth: number): HTMLElemen
   return group;
 }
 
-/** A row with its summary or its children: the unit the guides hang from. */
+/**
+ * The line under the newest Thread of a handoff chain, after that Thread's own summary or
+ * children: a button laid over the whole line folds or unfolds the chain's older Threads. It
+ * reads as a summary line does, starting under the newest Thread's title.
+ */
+function handoffFoldLine(
+  ownerDocument: Document,
+  fold: SidebarThreadTreeHandoffFold,
+  title: string,
+  labels: SidebarThreadTreeLabels,
+): HTMLElement {
+  const line = ownerDocument.createElement("div");
+  line.className = SIDEBAR_TREE_HANDOFF_FOLD_CLASS;
+  const button = ownerDocument.createElement("button");
+  button.type = "button";
+  button.className = SIDEBAR_TREE_HANDOFF_SUMMARY_CLASS;
+  button.setAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE, fold.chainKey);
+  button.setAttribute("aria-expanded", String(fold.expanded));
+  button.setAttribute("aria-label", labels.handedOffLabel(title, fold));
+  labels.handedOff(fold).forEach((part, index) => {
+    if (index > 0) button.append(HANDED_OFF_SEPARATOR);
+    // What leads the Threads below keeps the line's color; only their counts take a state's.
+    if (part.lead) button.append(part.lead);
+    const span = ownerDocument.createElement("span");
+    span.className = SIDEBAR_TREE_SUMMARY_PART_CLASS;
+    span.textContent = part.text;
+    if (part.activity) span.dataset.activity = part.activity;
+    button.append(span);
+  });
+  line.append(button);
+  return line;
+}
+
+/**
+ * A row with its summary or its children: the unit the guides hang from. The newest Thread of a
+ * handoff chain ends with the line that folds the chain's older Threads; an older one is marked.
+ */
 function branch(
   ownerDocument: Document,
   node: SidebarThreadTreeNodeView,
@@ -885,14 +913,18 @@ function branch(
   const element = ownerDocument.createElement("div");
   element.className = SIDEBAR_TREE_BRANCH_CLASS;
   element.style.setProperty("--cxh-indent", indentOf(node.depth));
+  if (node.handedOff) element.setAttribute(SIDEBAR_TREE_HANDED_OFF_ATTRIBUTE, "");
   element.append(treeRow(ownerDocument, node, labels));
-  if (node.descendants === 0) return { element, children: null };
-  if (!node.expanded) {
+  let children: HTMLElement | null = null;
+  if (node.descendants > 0 && !node.expanded)
     element.append(summaryLine(ownerDocument, node, labels));
-    return { element, children: null };
+  else if (node.descendants > 0) {
+    children = childrenGroup(ownerDocument, node.depth);
+    element.append(children);
   }
-  const children = childrenGroup(ownerDocument, node.depth);
-  element.append(children);
+  // Later nodes fill the group of children, which stays before the line.
+  if (node.handoffFold)
+    element.append(handoffFoldLine(ownerDocument, node.handoffFold, node.title, labels));
   return { element, children };
 }
 
@@ -993,6 +1025,8 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
       node.expanded,
       node.activity,
       node.opens,
+      node.handoffFold,
+      node.handedOff,
     ]),
   ];
 }
@@ -1001,95 +1035,30 @@ function presentationOf(view: SidebarThreadTreeView, withRoot: boolean, locale: 
   return JSON.stringify([locale, ...presentationValue(view, withRoot)]);
 }
 
+/** A handoff group's trees, `newest` the one whose title the fold line reads out. */
 function unitsPresentation(
+  newest: SidebarThreadTreeView,
   units: readonly SidebarThreadTreeView[],
   locale: string,
-  fold: SidebarThreadTreeHandoffFold | null = null,
 ): string {
-  return JSON.stringify([locale, fold, units.map((unit) => presentationValue(unit, true))]);
+  return JSON.stringify([
+    locale,
+    newest.handoffFold,
+    newest.root.title,
+    units.map((unit) => presentationValue(unit, true)),
+  ]);
 }
 
-function dotStateOf(status: SidebarThreadTreeStatus): HandoffDotState {
-  if (status === "running") return "running";
-  if (status === "pending") return "waiting";
-  return "idle";
-}
-
-function handoffFoldRow(
-  ownerDocument: Document,
-  middle: readonly SidebarThreadTreeView[],
-  fold: SidebarThreadTreeHandoffFold,
-  locale: string,
-): HTMLElement {
-  const chinese = /^zh\b/iu.test(locale);
-  const wrapper = ownerDocument.createElement("div");
-  wrapper.className = SIDEBAR_TREE_HANDOFF_FOLD_CLASS;
-  wrapper.setAttribute("data-expanded", String(fold.expanded));
-  const button = ownerDocument.createElement("button");
-  button.type = "button";
-  button.className = "cxh-handoff-pill";
-  button.setAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE, fold.chainKey);
-  button.setAttribute("aria-expanded", String(fold.expanded));
-  if (fold.expanded) {
-    button.title = handoffCollapseTooltip(middle.length, chinese);
-    const label = ownerDocument.createElement("span");
-    label.className = "cxh-handoff-pill-label";
-    label.textContent = handoffCollapseLabel(chinese);
-    const arrow = ownerDocument.createElement("span");
-    arrow.className = "cxh-handoff-pill-chevron";
-    arrow.setAttribute("aria-hidden", "true");
-    button.append(label, arrow);
-  } else {
-    button.title = handoffFoldTooltip(
-      middle.map((unit) => ({ title: unit.root.title, agent: unit.root.harness.name })),
-    );
-    const { dots, overflow } = handoffPillDots(middle.map((unit) => dotStateOf(unit.status)));
-    const dotsEl = ownerDocument.createElement("span");
-    dotsEl.className = "cxh-handoff-dots";
-    dotsEl.setAttribute("aria-hidden", "true");
-    let runningIndex = 0;
-    for (const state of dots) {
-      const dot = ownerDocument.createElement("span");
-      dot.className = "cxh-handoff-dot";
-      dot.setAttribute("data-dot-state", state);
-      if (state === "running") {
-        dot.style.setProperty("--cxh-dot-i", String(runningIndex));
-        runningIndex += 1;
-      }
-      dotsEl.append(dot);
-    }
-    if (overflow > 0) {
-      const more = ownerDocument.createElement("span");
-      more.className = "cxh-handoff-dots-more";
-      more.setAttribute("data-overflow", String(overflow));
-      more.textContent = `+${String(overflow)}`;
-      dotsEl.append(more);
-    }
-    const label = ownerDocument.createElement("span");
-    label.className = "cxh-handoff-pill-label";
-    label.textContent = handoffFoldLabel(middle.length, chinese);
-    const arrow = ownerDocument.createElement("span");
-    arrow.className = "cxh-handoff-pill-chevron";
-    arrow.setAttribute("aria-hidden", "true");
-    button.append(dotsEl, label, arrow);
-  }
-  wrapper.append(button);
-  return wrapper;
-}
-
-type RailPlace = "first" | "middle" | "last";
-
-function railPlace(index: number, count: number, startsRail: boolean): RailPlace {
-  if (index === 0 && startsRail) return "first";
-  return index === count - 1 ? "last" : "middle";
-}
-
-/** A tree drawn whole at the top level: its root as a codexhost row, then its summary or children. */
+/**
+ * A tree drawn whole at the top level: its root as a codexhost row, then its summary or children.
+ * The newest tree of a handoff group ends with the line that folds the older ones (`fold`); an
+ * older one is marked as such (`handedOff`).
+ */
 function unitBranch(
   ownerDocument: Document,
   unit: SidebarThreadTreeView,
   labels: SidebarThreadTreeLabels,
-  place: RailPlace | null,
+  role: { fold?: SidebarThreadTreeHandoffFold | undefined; handedOff?: boolean } = {},
 ): HTMLElement {
   const { element, children } = branch(
     ownerDocument,
@@ -1104,6 +1073,8 @@ function unitBranch(
       activity: unit.activity,
       ...unit.root,
       ...(unit.opens ? { opens: unit.opens } : {}),
+      ...(role.fold ? { handoffFold: role.fold } : {}),
+      ...(role.handedOff ? { handedOff: true as const } : {}),
     },
     labels,
   );
@@ -1111,8 +1082,12 @@ function unitBranch(
     fillChildren(ownerDocument, children, unit.nodes, labels);
     markTree(children, children, unit);
   }
-  if (place) element.setAttribute(SIDEBAR_TREE_RAIL_ATTRIBUTE, place);
   return element;
+}
+
+/** The older trees of a handoff group, drawn while its chain is expanded or never folds. */
+function shownHandoff(view: SidebarThreadTreeView): SidebarThreadTreeView[] {
+  return !view.handoffFold || view.handoffFold.expanded ? (view.handoff ?? []) : [];
 }
 
 /** After expanding from a summary, which leaves the DOM, focus stays on its Thread's toggle. */
@@ -1556,7 +1531,8 @@ function placeToggle(
 
 /**
  * Shows `view` on a native root row: the icon toggle and the summary or the children, then the
- * trees of the Threads it continues after context handoffs, with their rail.
+ * line that folds the trees of the Threads it continues after context handoffs, and those trees
+ * while they show.
  */
 export function renderSidebarThreadTreeRoot(
   api: DesktopExtensionApiV1,
@@ -1655,38 +1631,13 @@ export function renderSidebarThreadTreeRoot(
     currentHandlers.set(group, handlers);
     currentLabels.set(group, labels);
     applyMetrics(group, metrics);
-    const units = handoff;
-    const foldable = isHandoffChainFoldable(units.length + 1);
-    const fold = foldable
-      ? (view.handoffFold ?? {
-          chainKey: units[units.length - 1]?.threadId ?? view.threadId,
-          expanded: false,
-        })
-      : null;
-    rebuild(group, unitsPresentation(units, locale, fold), () => {
-      if (!fold) {
-        return units.map((unit, index) =>
-          unitBranch(ownerDocument, unit, labels, railPlace(index, units.length, false)),
-        );
-      }
-      const middle = units.slice(0, -1);
-      const origin = units[units.length - 1];
-      const foldEl = handoffFoldRow(ownerDocument, middle, fold, locale);
-      if (!origin) return [foldEl];
-      if (!fold.expanded) return [foldEl, unitBranch(ownerDocument, origin, labels, "last")];
-      return [
-        foldEl,
-        ...middle.map((unit) => unitBranch(ownerDocument, unit, labels, "middle")),
-        unitBranch(ownerDocument, origin, labels, "last"),
-      ];
-    });
+    const fold = view.handoffFold;
+    rebuild(group, unitsPresentation(view, handoff, locale), () => [
+      ...(fold ? [handoffFoldLine(ownerDocument, fold, view.root.title, labels)] : []),
+      ...shownHandoff(view).map((unit) => unitBranch(ownerDocument, unit, labels, { handedOff: true })),
+    ]);
   }
 
-  // The rail starts at the row's icon, on the first element after the row.
-  const head = handoff.length > 0 ? (tree ?? group) : null;
-  for (const element of [tree, group]) {
-    if (element) element.toggleAttribute(SIDEBAR_TREE_RAIL_HEAD_ATTRIBUTE, element === head);
-  }
   // React may re-insert the row's own content after these; keep codexhost content last, in order.
   const owned = [tree, group].filter((element): element is HTMLElement => element !== null);
   const tail = [...item.children].slice(-owned.length);
@@ -1698,8 +1649,9 @@ export function renderSidebarThreadTreeRoot(
 }
 
 /**
- * Shows `view` in place of a member's row, whose native content is hidden meanwhile, followed by
- * the trees of the Threads it continues after context handoffs, with their rail.
+ * Shows `view` in place of a member's row, whose native content is hidden meanwhile, with the line
+ * that folds the trees of the Threads it continues after context handoffs, and those trees while
+ * they show.
  */
 export function renderSidebarThreadTreeVirtual(
   api: DesktopExtensionApiV1,
@@ -1732,53 +1684,19 @@ export function renderSidebarThreadTreeVirtual(
   }
   if (container.getAttribute(SIDEBAR_TREE_VIRTUAL_ATTRIBUTE) !== view.threadId)
     container.setAttribute(SIDEBAR_TREE_VIRTUAL_ATTRIBUTE, view.threadId);
-  container.toggleAttribute(SIDEBAR_TREE_RAIL_ATTRIBUTE, handoff.length > 0);
   currentHandlers.set(container, handlers);
   currentLabels.set(container, labels);
   applyMetrics(container, metrics);
   if (item.firstElementChild !== container) api.dom.mount(container, item, "prepend");
-  const units = [view, ...handoff];
-  const foldable = handoff.length > 0 && isHandoffChainFoldable(units.length);
-  const fold = foldable
-    ? (view.handoffFold ?? {
-        chainKey: units[units.length - 1]?.threadId ?? view.threadId,
-        expanded: false,
-      })
-    : null;
   const presentation =
     handoff.length === 0
       ? presentationOf(view, true, locale)
-      : unitsPresentation(units, locale, fold);
-  rebuild(container, presentation, () => {
-    if (!fold) {
-      return units.map((unit, index) =>
-        unitBranch(
-          ownerDocument,
-          unit,
-          labels,
-          handoff.length === 0 ? null : railPlace(index, units.length, true),
-        ),
-      );
-    }
-    const newest = units[0];
-    const middle = units.slice(1, -1);
-    const origin = units[units.length - 1];
-    const foldEl = handoffFoldRow(ownerDocument, middle, fold, locale);
-    if (!newest || !origin) return [foldEl];
-    if (!fold.expanded) {
-      return [
-        unitBranch(ownerDocument, newest, labels, "first"),
-        foldEl,
-        unitBranch(ownerDocument, origin, labels, "last"),
-      ];
-    }
-    return [
-      unitBranch(ownerDocument, newest, labels, "first"),
-      foldEl,
-      ...middle.map((unit) => unitBranch(ownerDocument, unit, labels, "middle")),
-      unitBranch(ownerDocument, origin, labels, "last"),
-    ];
-  });
+      : unitsPresentation(view, [view, ...handoff], locale);
+  const fold = handoff.length > 0 ? view.handoffFold : undefined;
+  rebuild(container, presentation, () => [
+    unitBranch(ownerDocument, view, labels, { fold }),
+    ...shownHandoff(view).map((unit) => unitBranch(ownerDocument, unit, labels, { handedOff: true })),
+  ]);
   return true;
 }
 
