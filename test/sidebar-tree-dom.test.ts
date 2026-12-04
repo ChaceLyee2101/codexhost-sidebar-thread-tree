@@ -613,6 +613,19 @@ describe("sidebar-thread-tree DOM behavior", () => {
     expect(omittedRow.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   });
 
+  it("checks a plain list's layout once per pass and rechecks after a native change", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const rows = ["first", "second", "third"].map((id) => makeListRow(list, id, id).row);
+    const measure = vi.spyOn(list, "getClientRects");
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+    harness.setRows(rows);
+    expect(measure).toHaveBeenCalledTimes(1);
+    harness.setRows(rows.slice(1));
+    expect(measure).toHaveBeenCalledTimes(2);
+  });
+
   it("places the toggle before an Agent icon that sits outside the title trigger", () => {
     const harness = createHarness();
     const list = document.createElement("div");

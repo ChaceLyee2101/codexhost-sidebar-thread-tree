@@ -1806,6 +1806,14 @@ export function clearSidebarThreadTreeRow(api: DesktopExtensionApiV1, row: HTMLE
     row.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)?.remove();
     return;
   }
+  if (
+    !item.hasAttribute(markAttribute(api.id, "root-collapsed")) &&
+    !item.hasAttribute(markAttribute(api.id, "root-expanded")) &&
+    !item.hasAttribute(markAttribute(api.id, "anchor")) &&
+    !ownedChild(item, SIDEBAR_TREE_HANDOFF_ATTRIBUTE) &&
+    !row.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)
+  )
+    return;
   clearNativeRoot(api, row, item);
   clearHandoff(item);
   clearVirtual(api, item);
