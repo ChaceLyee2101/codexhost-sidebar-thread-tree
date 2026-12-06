@@ -221,7 +221,9 @@ function makeFakeApi(
 }
 
 async function flushFrames(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 25));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 function pointAt(target: Element, type: "mouseover" | "mouseout" = "mouseover"): void {
@@ -230,13 +232,23 @@ function pointAt(target: Element, type: "mouseover" | "mouseout" = "mouseover"):
 }
 
 describe("hideRoleAvatarsOf", () => {
-  it("defaults to true and turns off only when explicitly false", () => {
-    expect(hideRoleAvatarsOf(undefined)).toBe(true);
-    expect(hideRoleAvatarsOf(null)).toBe(true);
-    expect(hideRoleAvatarsOf({})).toBe(true);
-    expect(hideRoleAvatarsOf({ hideRoleAvatars: true })).toBe(true);
-    expect(hideRoleAvatarsOf({ hideRoleAvatars: "false" })).toBe(true);
+  it("defaults to false (matching manifest.json) and turns on only when explicitly true", async () => {
+    const { readFileSync } = await vi.importActual<{
+      readFileSync(path: URL, encoding: "utf8"): string;
+    }>("node:fs");
+    const { URL: NodeURL } = await vi.importActual<{ URL: typeof URL }>("node:url");
+    const manifest = JSON.parse(
+      readFileSync(new NodeURL("../manifest.json", import.meta.url), "utf8"),
+    ) as { settingsSchema?: Array<{ key?: string; default?: unknown }> };
+    const field = manifest.settingsSchema?.find((item) => item.key === "hideRoleAvatars");
+    expect(field?.default).toBe(false);
+
+    expect(hideRoleAvatarsOf(undefined)).toBe(false);
+    expect(hideRoleAvatarsOf(null)).toBe(false);
+    expect(hideRoleAvatarsOf({})).toBe(false);
     expect(hideRoleAvatarsOf({ hideRoleAvatars: false })).toBe(false);
+    expect(hideRoleAvatarsOf({ hideRoleAvatars: "true" })).toBe(false);
+    expect(hideRoleAvatarsOf({ hideRoleAvatars: true })).toBe(true);
   });
 });
 
@@ -255,7 +267,7 @@ describe("activateWebRoleRows", () => {
 
     const { api } = makeFakeApi({
       storage: {
-        get: () => Promise.resolve({}),
+        get: () => Promise.resolve({ hideRoleAvatars: true }),
         onChange: (cb) => {
           listener = cb;
           return unsubSettings;
@@ -268,6 +280,7 @@ describe("activateWebRoleRows", () => {
     });
 
     const stop = activateWebRoleRows(api);
+    cleanups.push(stop);
     treeListener?.({
       revision: 1,
       parents: { "child-1": "parent-1" },
@@ -310,6 +323,10 @@ describe("activateWebRoleRows", () => {
     const row = makeRoleRow({ id: "parent-2", parent: true, expanded: false });
     let treeListener: ((tree: ThreadTreeSnapshot) => void) | undefined;
     const { api } = makeFakeApi({
+      storage: {
+        get: () => Promise.resolve({ hideRoleAvatars: true }),
+        onChange: () => () => {},
+      },
       watchTree: (cb) => {
         treeListener = cb;
         return () => {};
@@ -353,7 +370,12 @@ describe("activateWebRoleRows", () => {
     sampleHolder.innerHTML = `<span data-harness-id="codex" title="Codex"><img src="/harness-icons/codex" alt=""></span>`;
     row.closest('[data-cx-region="sidebar"]')!.append(sampleHolder);
 
-    const { api } = makeFakeApi();
+    const { api } = makeFakeApi({
+      storage: {
+        get: () => Promise.resolve({ hideRoleAvatars: true }),
+        onChange: () => () => {},
+      },
+    });
     const stop = activateWebRoleRows(api);
     cleanups.push(stop);
     await flushFrames();
@@ -378,23 +400,22 @@ describe("activateWebRoleRows", () => {
     const stop = activateWebRoleRows(api);
     cleanups.push(stop);
 
-    listener?.({ hideRoleAvatars: false });
-    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(false);
+    listener?.({ hideRoleAvatars: true });
+    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(true);
 
-    resolveGet({ hideRoleAvatars: true });
+    resolveGet({ hideRoleAvatars: false });
     await flushFrames();
-    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(false);
+    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(true);
   });
 
-  it("stays on when storage is absent or fails to read", async () => {
+  it("stays off when storage is absent or fails to read", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     cleanups.push(() => warn.mockRestore());
 
     const noStorage = makeFakeApi();
     const stop1 = activateWebRoleRows(noStorage.api);
-    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(true);
-    stop1();
     expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(false);
+    stop1();
 
     const failing = makeFakeApi({
       storage: {
@@ -405,7 +426,172 @@ describe("activateWebRoleRows", () => {
     const stop2 = activateWebRoleRows(failing.api);
     cleanups.push(stop2);
     await flushFrames();
-    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(true);
+    expect(document.documentElement.hasAttribute(MARK_ATTR)).toBe(false);
+  });
+
+  it("ignores conversation-area streaming outside the sidebar without rescanning", async () => {
+    let treeListener: ((tree: ThreadTreeSnapshot) => void) | undefined;
+    const row = makeRoleRow({ id: "parent-stream", parent: true, expanded: false });
+    const sidebar = row.closest<HTMLElement>('[data-cx-region="sidebar"]')!;
+    const sampleHolder = document.createElement("div");
+    sampleHolder.innerHTML = `<span data-harness-id="claude-code" title="Claude Code"><svg data-sample="claude"></svg></span>`;
+    sidebar.append(sampleHolder);
+
+    const conversation = document.createElement("main");
+    conversation.setAttribute("data-cx-region", "conversation");
+    document.body.append(conversation);
+
+    const { api } = makeFakeApi({
+      storage: {
+        get: () => Promise.resolve({ hideRoleAvatars: true }),
+        onChange: () => () => {},
+      },
+      watchTree: (cb) => {
+        treeListener = cb;
+        return () => {};
+      },
+    });
+    cleanups.push(activateWebRoleRows(api));
+    treeListener?.({
+      revision: 1,
+      parents: { "child-stream": "parent-stream" },
+      nodes: {
+        "parent-stream": { harnessId: "claude-code", status: "idle", archived: false },
+        "child-stream": { harnessId: "codex", status: "idle", archived: false },
+      },
+      truncated: false,
+    } as unknown as ThreadTreeSnapshot);
+    await flushFrames();
+    expect(row.querySelector('[data-cxh-role-agent="claude-code"]')).not.toBeNull();
+
+    const scanSpy = vi.spyOn(sidebar, "querySelectorAll");
+    const chunk = document.createElement("div");
+    chunk.innerHTML = `<pre><code>const x = 1;</code></pre><span title="Streaming">token</span>`;
+    const span = chunk.querySelector("span")!;
+    const chunkQuerySpy = vi.spyOn(chunk, "querySelector");
+    conversation.append(chunk);
+    span.setAttribute("title", "Updated token");
+    chunk.remove();
+    await flushFrames();
+
+    expect(scanSpy).not.toHaveBeenCalled();
+    expect(chunkQuerySpy).not.toHaveBeenCalled();
+  });
+
+  it("attaches when the sidebar mounts late and rebinds when the sidebar is remounted", async () => {
+    let treeListener: ((tree: ThreadTreeSnapshot) => void) | undefined;
+    const shell = document.createElement("div");
+    shell.setAttribute("data-cx-region", "app");
+    const conversation = document.createElement("main");
+    conversation.setAttribute("data-cx-region", "conversation");
+    shell.append(conversation);
+    document.body.append(shell);
+
+    const { api } = makeFakeApi({
+      storage: {
+        get: () => Promise.resolve({ hideRoleAvatars: true }),
+        onChange: () => () => {},
+      },
+      watchTree: (cb) => {
+        treeListener = cb;
+        return () => {};
+      },
+    });
+    cleanups.push(activateWebRoleRows(api));
+    treeListener?.({
+      revision: 1,
+      parents: { "child-late": "parent-late" },
+      nodes: {
+        "parent-late": { harnessId: "claude-code", status: "idle", archived: false },
+        "child-late": { harnessId: "codex", status: "idle", archived: false },
+      },
+      truncated: false,
+    } as unknown as ThreadTreeSnapshot);
+    await flushFrames();
+
+    const buildSidebar = (wrapperClass: string) => {
+      const wrapper = document.createElement("div");
+      wrapper.className = wrapperClass;
+      const sidebar = document.createElement("div");
+      sidebar.setAttribute("data-cx-region", "sidebar");
+      const branch = document.createElement("div");
+      branch.setAttribute("data-thread-branch", "parent-late");
+      const row = document.createElement("div");
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("data-row-key", "recent:parent-late");
+      row.setAttribute("aria-expanded", "false");
+      row.innerHTML = `<span data-thread-icon-toggle="true"><span data-role-avatar="" title="Lead · Claude Code"></span><span class="foldChevron"></span></span><span data-role-badge="">[Lead]</span>`;
+      branch.append(row);
+      const sample = document.createElement("span");
+      sample.setAttribute("data-harness-id", "claude-code");
+      sample.innerHTML = `<svg data-sample="claude"></svg>`;
+      sidebar.append(branch, sample);
+      wrapper.append(sidebar);
+      return { wrapper, sidebar, row };
+    };
+
+    // Late initial mount.
+    const desktop = buildSidebar("desktop-col");
+    shell.prepend(desktop.wrapper);
+    await flushFrames();
+    expect(desktop.row.querySelector('[data-cxh-role-agent="claude-code"]')).not.toBeNull();
+
+    // Remount into a phone drawer wrapper (desktop <-> phone switch).
+    desktop.wrapper.remove();
+    const phone = buildSidebar("phone-drawer");
+    shell.prepend(phone.wrapper);
+    await flushFrames();
+    expect(phone.row.querySelector('[data-cxh-role-agent="claude-code"]')).not.toBeNull();
+
+    // After remounting, conversation streaming still does not rescan the new sidebar.
+    const scanSpy = vi.spyOn(phone.sidebar, "querySelectorAll");
+    const msg = document.createElement("p");
+    msg.textContent = "streaming chunk";
+    conversation.append(msg);
+    await flushFrames();
+    expect(scanSpy).not.toHaveBeenCalled();
+  });
+
+  it("disconnects DOM observation while hideRoleAvatars is off (including by default)", async () => {
+    let listener: ((values: Record<string, unknown>) => void) | undefined;
+    const row = makeRoleRow({ id: "parent-off", parent: true, expanded: false });
+    const sidebar = row.closest<HTMLElement>('[data-cx-region="sidebar"]')!;
+    const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
+    cleanups.push(() => observeSpy.mockRestore());
+
+    const { api } = makeFakeApi({
+      storage: {
+        get: () => Promise.resolve({}),
+        onChange: (cb) => {
+          listener = cb;
+          return () => {};
+        },
+      },
+    });
+    cleanups.push(activateWebRoleRows(api));
+    await flushFrames();
+
+    expect(observeSpy).not.toHaveBeenCalled();
+
+    // Turning the setting on attaches observation scoped to the sidebar and mounts icons.
+    const sample = document.createElement("span");
+    sample.setAttribute("data-harness-id", "claude-code");
+    sample.setAttribute("title", "Claude Code");
+    sample.innerHTML = `<svg></svg>`;
+    sidebar.append(sample);
+    listener?.({ hideRoleAvatars: true });
+    await flushFrames();
+    expect(observeSpy).toHaveBeenCalled();
+    expect(row.querySelector('[data-cxh-role-agent="claude-code"]')).not.toBeNull();
+
+    // Turning it back off disconnects observation again.
+    const scanSpy = vi.spyOn(sidebar, "querySelectorAll");
+    listener?.({ hideRoleAvatars: false });
+    expect(row.querySelector("[data-cxh-role-agent]")).toBeNull();
+    const extra = document.createElement("div");
+    sidebar.append(extra);
+    await flushFrames();
+    expect(scanSpy).not.toHaveBeenCalled();
   });
 });
 

@@ -6,7 +6,7 @@ import type {
 
 import { delegationTimesOfTree } from "./delegation.js";
 
-export interface History {
+export interface RemoteTree {
   hostId: string;
   parents: Map<string, string>;
   children: Map<string, string[]>;
@@ -15,7 +15,7 @@ export interface History {
 }
 
 /** The remote owner is authoritative. Rebuild on each snapshot, including removed edges. */
-export function liveHistory(hostId: string, tree: ThreadTreeSnapshot): History {
+export function remoteTreeFromSnapshot(hostId: string, tree: ThreadTreeSnapshot): RemoteTree {
   const nodes: Readonly<Record<string, ThreadTreeNode>> = tree.nodes;
   const parents = new Map<string, string>();
   const children = new Map<string, string[]>();
@@ -32,11 +32,11 @@ export function liveHistory(hostId: string, tree: ThreadTreeSnapshot): History {
 }
 const rawId = (id: string | null) => id?.replace(/^local:/u, "") ?? "";
 const prefix = "sidebar-ssh-history:";
-export const historyKey = (host: string, id: string) => prefix + JSON.stringify([host, id]);
-export const isHistoryKey = (id: string) => id.startsWith(prefix);
+export const remoteThreadKey = (host: string, id: string) => prefix + JSON.stringify([host, id]);
+export const isRemoteThreadKey = (id: string) => id.startsWith(prefix);
 
 /** Require both the observed identity and the current native DOM identity after row recycling. */
-export function matchesHistoryRow(row: DesktopSidebarRow, host: string, id: string): boolean {
+export function matchesRemoteThreadRow(row: DesktopSidebarRow, host: string, id: string): boolean {
   const el = row.element;
   return (
     row.isConnected() &&
@@ -48,19 +48,19 @@ export function matchesHistoryRow(row: DesktopSidebarRow, host: string, id: stri
   );
 }
 
-export function projectHistory(
-  history: History,
+export function projectRemoteTree(
+  remoteTree: RemoteTree,
   observed: readonly DesktopSidebarRow[],
   usable: (row: DesktopSidebarRow) => boolean,
 ) {
-  const { hostId, nodes } = history;
+  const { hostId, nodes } = remoteTree;
   const lists = new Map<Element, Map<string, DesktopSidebarRow | null>>();
   const pinned = new Set<string>();
   for (const row of observed) {
     const id = rawId(row.threadId);
     if (
-      (!history.parents.has(id) && !history.children.has(id)) ||
-      !matchesHistoryRow(row, hostId, id)
+      (!remoteTree.parents.has(id) && !remoteTree.children.has(id)) ||
+      !matchesRemoteThreadRow(row, hostId, id)
     )
       continue;
     const list = row.element.closest('[role="listitem"]')?.parentElement;
@@ -74,11 +74,11 @@ export function projectHistory(
   const parents: Record<string, string> = {};
   const rawIds = new Map<string, string>();
   const mounted: Array<{ threadId: string; element: HTMLElement }> = [];
-  const keys = (id: string) => historyKey(hostId, id);
+  const keys = (id: string) => remoteThreadKey(hostId, id);
   for (const rows of lists.values()) {
     // Starting at real roots prevents the planner from replacing an orphan row in a different list.
     const queue = [...rows.keys()].filter(
-      (id) => rows.get(id) && !history.parents.has(id) && history.children.has(id),
+      (id) => rows.get(id) && !remoteTree.parents.has(id) && remoteTree.children.has(id),
     );
     const added = new Set<string>();
     function add(id: string) {
@@ -93,7 +93,7 @@ export function projectHistory(
     }
     for (let i = 0; i < queue.length; i++) {
       const parent = queue[i]!;
-      for (const child of history.children.get(parent) ?? []) {
+      for (const child of remoteTree.children.get(parent) ?? []) {
         const row = rows.get(child);
         if (row === null || pinned.has(child)) continue;
         const node = nodes[child];

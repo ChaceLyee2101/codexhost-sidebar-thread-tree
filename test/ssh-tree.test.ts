@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
-import { liveHistory, projectHistory, historyKey } from "../src/ssh-tree.js";
+import { remoteTreeFromSnapshot, projectRemoteTree, remoteThreadKey } from "../src/ssh-tree.js";
 import { threadTreeSnapshotSchema } from "@codexhost/shared-contracts";
 const host = "remote-ssh:test";
 function row(list: HTMLElement, id: string) {
@@ -20,9 +20,9 @@ function row(list: HTMLElement, id: string) {
     isConnected: () => true,
   };
 }
-function history(parents: Record<string, string>, untitled?: string) {
+function remoteTree(parents: Record<string, string>, untitled?: string) {
   const ids = [...new Set([...Object.keys(parents), ...Object.values(parents)])];
-  return liveHistory(
+  return remoteTreeFromSnapshot(
     host,
     threadTreeSnapshotSchema.parse({
       revision: 1,
@@ -44,10 +44,10 @@ function history(parents: Record<string, string>, untitled?: string) {
 }
 it("keeps a virtualized middle generation and counts an untitled waiting grandchild", () => {
   const g = row(document.createElement("div"), "g");
-  const projected = projectHistory(history({ p: "g", c: "p" }, "c"), [g], () => true);
+  const projected = projectRemoteTree(remoteTree({ p: "g", c: "p" }, "c"), [g], () => true);
   expect(projected.parents).toEqual({
-    [historyKey(host, "p")]: historyKey(host, "g"),
-    [historyKey(host, "c")]: historyKey(host, "p"),
+    [remoteThreadKey(host, "p")]: remoteThreadKey(host, "g"),
+    [remoteThreadKey(host, "c")]: remoteThreadKey(host, "p"),
   });
 });
 it("folds a duplicate child only in lists with the real root and checks each mounted row once", () => {
@@ -59,7 +59,7 @@ it("folds a duplicate child only in lists with the real root and checks each mou
   const parents = Object.fromEntries(Array.from({ length: 2400 }, (_, i) => ["child" + i, "p"]));
   parents.c = "p";
   const usable = vi.fn(() => true);
-  const o = projectHistory(history(parents), [other, c, p], usable);
+  const o = projectRemoteTree(remoteTree(parents), [other, c, p], usable);
   expect(o.mounted.map((r) => r.element)).toEqual([p.element, c.element]);
   expect(Object.keys(o.parents)).toHaveLength(2401);
   expect(usable.mock.calls.length).toBeLessThanOrEqual(3);

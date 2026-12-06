@@ -5,6 +5,7 @@ import {
   type MarkedPathColor,
   type PathColor,
 } from "../path-color.js";
+import { createSidebarObserver } from "./sidebar-observer.js";
 
 /**
  * The tree of the open Thread in codexhost Web's sidebar, in the color the extension's settings
@@ -20,6 +21,13 @@ import {
  * (handoff-web.ts) are the extension's own copies; they carry the same tones in data-cxh-tone and
  * places in data-cxh-path. Nothing of Web's is moved, wrapped or copied for this.
  *
+ * Copies of children that continue one another stand among their siblings, right after the host's
+ * own content, in the host's branch; Web's own branches of them are hidden. The way to such a copy
+ * runs as to a child there: it passes the branches above the host and the host, runs down the
+ * stem the group draws beside its line (`pass` on the group's container) and turns into the copy
+ * (`turn` on its unit). A child Web shows that the way reaches after the host passes the host's
+ * stem and the copies too.
+ *
  * Where Web shows the open Thread, its own tree says where the Thread hangs. While a Thread above
  * it is collapsed, Web shows none of the Threads below, and codexhost's Thread tree
  * (`api.threads`) says which collapsed row holds it: the way then ends at that row.
@@ -34,6 +42,10 @@ const GUIDE_GROUP_SELECTOR = `[role="group"][${GUIDE_ATTRIBUTE}]`;
 const MOUNT_ATTRIBUTE = "data-cx-web-ext-mount";
 const MOUNT_SELECTOR = `[${MOUNT_ATTRIBUTE}]`;
 const SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
+/** The container of a chain among the children of one parent (handoff-web.ts). */
+const SIBLINGS_SELECTOR = '[data-cxh-level="child"]';
+/** On each unit of such a chain: the newest Thread's copy (`head`) or an older one's (`older`). */
+const SIBLING_ATTRIBUTE = "data-cxh-sibling";
 /** Where an element of a mirrored row is on the way. */
 const MIRROR_PLACE_ATTRIBUTE = "data-cxh-path";
 /** The tone of a group of a mirrored row. */
@@ -72,27 +84,61 @@ interface PathApi {
   }>;
 }
 
-/** The branch whose group holds `branch`, when it hangs in one. */
+/** The unit of a copy that stands among its siblings, when `branch` is such a copy. */
+function siblingUnitOf(branch: Element): Element | null {
+  const unit = branch.parentElement;
+  return unit?.hasAttribute(SIBLING_ATTRIBUTE) && unit.parentElement?.matches(SIBLINGS_SELECTOR)
+    ? unit
+    : null;
+}
+
+/** The branch whose group holds `branch`, when it hangs in one; a copy's is its host's. */
 function parentBranch(branch: Element): Element | null {
+  const host = siblingUnitOf(branch)?.parentElement?.parentElement;
+  if (host) return parentBranch(host);
   const group = branch.parentElement;
   const parent = group?.parentElement;
   if (!group || !parent || group.getAttribute("role") !== "group") return null;
   return parent.hasAttribute(BRANCH_ATTRIBUTE) ? parent : null;
 }
 
+/** Marks a branch the way passes, and the copies of its siblings in it with the stem beside them. */
+function pass(way: Map<Element, WayPlace>, branch: Element): void {
+  way.set(branch, "pass");
+  const siblings = branch.querySelector(`:scope > ${SIBLINGS_SELECTOR}`);
+  if (!siblings) return;
+  way.set(siblings, "pass");
+  for (const unit of siblings.children)
+    if (unit.getAttribute(SIBLING_ATTRIBUTE) === "older") way.set(unit, "pass");
+}
+
 /**
  * The groups and branches on the way from `branch` up to its tree's root, by their place. Web
- * draws no guides from the fourth level on; the way goes up through such levels unmarked.
+ * draws no guides from the fourth level on; the way goes up through such levels unmarked. A copy
+ * that stands among its siblings takes the place of its host's content.
  */
 export function wayFrom(branch: Element): Map<Element, WayPlace> {
   const way = new Map<Element, WayPlace>();
   for (let current = branch, parent = parentBranch(current); parent; ) {
-    const group = current.parentElement;
+    const unit = siblingUnitOf(current);
+    const siblings = unit?.parentElement ?? null;
+    const host = siblings?.parentElement ?? null;
+    const anchor = unit && host ? host : current;
+    const group = anchor.parentElement;
     if (group?.hasAttribute(GUIDE_ATTRIBUTE)) {
       way.set(group, "group");
-      for (let above = current.previousElementSibling; above; above = above.previousElementSibling)
-        if (above.hasAttribute(BRANCH_ATTRIBUTE)) way.set(above, "pass");
-      way.set(current, "turn");
+      for (let above = anchor.previousElementSibling; above; above = above.previousElementSibling)
+        if (above.hasAttribute(BRANCH_ATTRIBUTE)) pass(way, above);
+      if (!unit || !siblings || unit.getAttribute(SIBLING_ATTRIBUTE) !== "older") {
+        // The newest Thread's copy stands where the host's own row stood.
+        way.set(anchor, "turn");
+      } else {
+        way.set(anchor, "pass");
+        way.set(siblings, "pass");
+        for (let before = unit.previousElementSibling; before; before = before.previousElementSibling)
+          if (before.getAttribute(SIBLING_ATTRIBUTE) === "older") way.set(before, "pass");
+        way.set(unit, "turn");
+      }
     }
     current = parent;
     parent = parentBranch(current);
@@ -247,12 +293,16 @@ export function activateWebPath(
     return lineage(branch).every((id, index) => way[at + index] === id);
   };
 
-  /** The groups that draw guides in the tree of `top`, a tree's root, and not in another's copy. */
+  /**
+   * The groups that draw guides in the tree of `top`, a tree's root, and not in another's copy:
+   * the copies of its children that stand among their siblings are of its tree.
+   */
   const guidesOf = (top: Element): Element[] => {
     const mount = top.closest(MOUNT_SELECTOR);
-    return [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter(
-      (group) => group.closest(MOUNT_SELECTOR) === mount,
-    );
+    return [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter((group) => {
+      const own = group.closest(MOUNT_SELECTOR);
+      return own === mount || (own !== null && own.matches(SIBLINGS_SELECTOR) && top !== own);
+    });
   };
 
   /** Marks the open Thread's tree in every list that shows it, and unmarks the rest. */
@@ -266,10 +316,14 @@ export function activateWebPath(
     // not be drawn at all: the tree is then left as Web draws it.
     if (openThreadId !== null && palette) {
       const scope = root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
-      // Rows another extension shows are its own.
+      // Rows another extension shows are its own. A child Web shows only as a copy among its
+      // siblings is on the way there, not in its hidden branch.
+      const hidden = `[data-cx-ext-${api.id}-hidden]`;
       const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
         const mount = branch.closest(MOUNT_SELECTOR);
-        return !mount || mount.getAttribute(MOUNT_ATTRIBUTE) === api.id;
+        if (mount && mount.getAttribute(MOUNT_ATTRIBUTE) !== api.id) return false;
+        const hiddenBranch = branch.closest(hidden);
+        return !hiddenBranch || parentBranch(hiddenBranch) === null;
       });
       // Where Web shows the open Thread, its own tree says where the Thread hangs: in every list
       // alike, as Web builds one tree for all of them.
@@ -308,9 +362,9 @@ export function activateWebPath(
     else queueMicrotask(apply);
   };
 
-  /** Whether a change can move the tree: Web's tree changed, or a mirror of it was drawn again. */
-  const touchesTree = (mutation: MutationRecord): boolean => {
-    if (mutation.type === "attributes") return true;
+  /** Fallback relevance check used only before `[data-cx-region="sidebar"]` mounts. */
+  const touchesTreeFallback = (mutation: MutationRecord): boolean => {
+    if (mutation.type === "attributes") return mutation.attributeName !== "data-cx-region";
     if (elementOf(mutation.target)?.closest(SIDEBAR_REGION_SELECTOR)) return true;
     return [...mutation.addedNodes, ...mutation.removedNodes].some(
       (node) =>
@@ -320,14 +374,15 @@ export function activateWebPath(
     );
   };
 
-  const observer = new view.MutationObserver((mutations) => {
-    if (!disposed && mutations.some(touchesTree)) schedule();
-  });
-  observer.observe(root.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  const sidebarObserver = createSidebarObserver(root, view, {
     attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE],
+    onMutations(mutations, attached) {
+      if (disposed) return;
+      if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();
+    },
+    onSidebarChange() {
+      if (!disposed) schedule();
+    },
   });
 
   const showThread = (threadId: string | null): void => {
@@ -419,7 +474,7 @@ export function activateWebPath(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    observer.disconnect();
+    sidebarObserver.stop();
     if (rafId !== undefined) view.cancelAnimationFrame?.(rafId);
     for (const stop of stops.splice(0)) {
       try {

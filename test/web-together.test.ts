@@ -9,6 +9,7 @@ import {
   type ThreadTreeSnapshot,
   type WebExtensionApi,
 } from "@codexhost/shared-contracts";
+import { WEB_HANDOFF_FOLDS_KEY } from "../src/web/handoff-web.js";
 import { activate } from "../src/web/index.js";
 
 /**
@@ -71,6 +72,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const stop of cleanups.splice(0)) stop();
+  localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
   vi.restoreAllMocks();
   document.body.replaceChildren();
   document.head.replaceChildren();
@@ -98,10 +100,15 @@ function useStyles(): void {
   document.head.append(style);
 }
 
-/** A Thread of Web's sidebar tree: its agent, and its children while it has any. */
+/**
+ * A Thread of Web's sidebar tree: its agent, and its children while it has any. A Role Thread's row
+ * shows the Role's round avatar where an agent icon would be, and the Role's label before its
+ * title; it has no agent icon.
+ */
 interface WebThread {
   id: string;
   agent?: string;
+  role?: string;
   expanded?: boolean;
   children?: readonly WebThread[];
 }
@@ -114,7 +121,15 @@ interface WebThread {
 function rowHtml(thread: WebThread, style: TreeStyle): string {
   const parent = (thread.children?.length ?? 0) > 0;
   const expanded = thread.expanded === true;
-  const identity = `<div data-slot="sidebar.session.row.identity" style="display: contents;"><span data-harness-id="${thread.agent ?? "codex"}" role="img" aria-label="${thread.agent ?? "codex"}"><svg></svg></span></div>${
+  const face =
+    thread.role === undefined
+      ? `<span data-harness-id="${thread.agent ?? "codex"}" role="img" aria-label="${thread.agent ?? "codex"}"><svg></svg></span>`
+      : `<span role="img" data-role-avatar aria-label="${thread.role}"><img alt=""></span>`;
+  const label =
+    thread.role === undefined
+      ? ""
+      : `<div data-slot="sidebar.session.row.titlePrefix" style="display: contents;"><span data-role-badge>${thread.role}</span></div>`;
+  const identity = `<div data-slot="sidebar.session.row.identity" style="display: contents;">${face}</div>${
     parent && !expanded && style === "ring"
       ? '<span class="ring" data-thread-ring="running" aria-hidden="true"><svg></svg></span>'
       : ""
@@ -124,9 +139,9 @@ function rowHtml(thread: WebThread, style: TreeStyle): string {
     : `<span class="slot">${identity}</span>`;
   const summary =
     parent && !expanded && style === "summary"
-      ? '<button type="button" data-thread-summary aria-expanded="false">2 child sessions</button>'
+      ? '<button type="button" data-thread-summary aria-expanded="false" style="padding: 2px 8px;">2 child sessions</button>'
       : "";
-  return `<div class="sessionMain">${icon}<span data-session-title="true" class="title"><span class="titleText">Plan ${thread.id}</span></span><span class="trailing"><span class="time">5分钟</span><span class="rowActions"><span><button type="button" aria-label="actions" aria-haspopup="menu" aria-expanded="false"></button></span><span class="quickActions"><button type="button" aria-label="归档会话"></button></span></span></span></div>${summary}`;
+  return `<div class="sessionMain">${icon}${label}<span data-session-title="true" class="title"><span class="titleText">Plan ${thread.id}</span></span><span class="trailing"><span class="time">5分钟</span><span class="rowActions"><span><button type="button" aria-label="actions" aria-haspopup="menu" aria-expanded="false"></button></span><span class="quickActions"><button type="button" aria-label="归档会话"></button></span></span></span></div>${summary}`;
 }
 
 /**
@@ -354,22 +369,24 @@ function tones(scope: ParentNode = document): string[] {
   return found;
 }
 
-/** The handoff group's rail: its mode, each unit's place on it, and the places measured. */
-function rail(scope: ParentNode): string[] {
-  return [...scope.querySelectorAll<HTMLElement>(".cxh-handoff, .cxh-handoff-unit")].map(
-    (element) =>
-      [
-        element.className,
-        element.getAttribute("data-mode") ?? element.getAttribute("data-handoff"),
-        element.getAttribute("style") ?? "",
-      ].join(" | "),
+/** The Threads a handoff group shows, by their rows' keys. */
+function unitsIn(scope: ParentNode): (string | null | undefined)[] {
+  return [...scope.querySelectorAll<HTMLElement>(".cxh-handoff-unit")].map((unit) =>
+    unit.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
   );
+}
+
+/** Remembers the chain that started from `chainKey` as expanded, as a press on its line does. */
+function rememberExpanded(...chainKeys: string[]): void {
+  localStorage.setItem(WEB_HANDOFF_FOLDS_KEY, JSON.stringify(chainKeys));
 }
 
 interface Box {
   top: number;
   left: number;
   height: number;
+  /** Nothing is wide unless placed so. */
+  width?: number;
   parent: HTMLElement | null;
 }
 
@@ -414,6 +431,11 @@ function layOut(
     ) {
       return box(this).height;
     }),
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return box(this).width ?? 0;
+    }),
     vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(function (
       this: HTMLElement,
     ) {
@@ -453,8 +475,9 @@ function pointAt(target: Element, type: "mouseover" | "mouseout" = "mouseover"):
 /** The selector of web.css's rule that sets an older Thread's title back. */
 function olderTitleSelector(): string {
   const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
-  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(([, , body = ""]) =>
-    body.includes("--dsw-alias-label-secondary"),
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(
+    ([, selector = "", body = ""]) =>
+      selector.includes("[data-cxh-handed-off]") && body.includes("--dsw-alias-label-tertiary"),
   );
   expect(rules).toHaveLength(1);
   return must(rules[0]?.[1], "older title rule").replace(/\s+/gu, " ").trim();
@@ -494,7 +517,7 @@ const WAY_TO_B2 = [
 ];
 
 describe("the way to the open Thread inside a Web handoff group", () => {
-  it("marks the way on the mirrored tree where the group shows it, and leaves the rail as it is", async () => {
+  it("marks the way on the mirrored tree where the group shows it", async () => {
     for (const style of STYLES) {
       const run = async (open: string | null) => {
         const web = webSidebar(
@@ -509,7 +532,6 @@ describe("the way to the open Thread inside a Web handoff group", () => {
         await settle();
         const group = must(web.branch("newest").querySelector(".cxh-handoff"), "group");
         const result = {
-          rail: rail(group),
           mirrored: way(group),
           own: way(web.branch("older")),
           hidden: web.branch("older").hasAttribute(`${MARK}hidden`),
@@ -522,18 +544,17 @@ describe("the way to the open Thread inside a Web handoff group", () => {
         document.body.replaceChildren();
         return result;
       };
+      // Folded while nothing in the older Thread's tree is open.
       const closed = await run(null);
+      expect(closed.copy, style).toBeNull();
+      expect(closed.mirrored, style).toEqual([]);
+      // A Thread in the older Thread's tree is open: its chain expands, the way runs in the copy.
       const opened = await run("b2");
+      expect(opened.copy, style).not.toBeNull();
       expect(opened.mirrored, style).toEqual(WAY_TO_B2.map((place) => `mirror ${place}`));
       // Web's own row of the older Thread, hidden next to the group, carries the way too.
       expect(opened.hidden, style).toBe(true);
       expect(opened.own, style).toEqual(WAY_TO_B2);
-      // The rail, its arrowheads and the places measured for them are those of no open Thread.
-      expect(closed.mirrored, style).toEqual([]);
-      expect(opened.rail, style).toEqual(closed.rail);
-      expect(opened.rail.join("\n"), style).toMatch(
-        /cxh-handoff-unit \| last \| --cxh-icon-cy: 16px/u,
-      );
     }
   });
 
@@ -554,10 +575,7 @@ describe("the way to the open Thread inside a Web handoff group", () => {
       const group = must(anchor.querySelector(".cxh-handoff"), "group");
       expect(group.getAttribute("data-mode"), style).toBe("virtual");
       const units = [...group.querySelectorAll(".cxh-handoff-unit")];
-      expect(
-        units.map((unit) => unit.getAttribute("data-handoff")),
-        style,
-      ).toEqual(["first", "last"]);
+      expect(unitsIn(group), style).toEqual(["recent:newest", "recent:older"]);
       expect(way(must(units[1], "older's unit")), style).toEqual(
         WAY_TO_B2.map((place) => `mirror ${place}`),
       );
@@ -586,7 +604,7 @@ describe("the open Thread's tree inside a Web handoff group", () => {
   const THREADS = ["newest", "n1", "other", ...OLDER_THREADS];
   const PARENTS = { n1: "newest", ...OLDER_PARENTS };
 
-  it("draws the older Thread's tree where the group shows it, and leaves the newest one's tree and the rail as they are", async () => {
+  it("draws the older Thread's tree where the group shows it, and leaves the newest one's tree as it is", async () => {
     for (const style of STYLES) {
       const run = async (open: string | null) => {
         const web = webSidebar([NEWEST, { id: "other" }, OLDER], style);
@@ -600,7 +618,6 @@ describe("the open Thread's tree inside a Web handoff group", () => {
           "newest's children",
         );
         const result = {
-          rail: rail(group),
           mirrored: tones(group),
           older: tones(web.branch("older")),
           // The newest Thread's own group of children, whose tone is a mark on the group itself.
@@ -622,7 +639,6 @@ describe("the open Thread's tree inside a Web handoff group", () => {
       expect(opened.older, style).toEqual(["dim older's children", "dim a2's children"]);
       // The newest Thread's own tree is another tree: Web's guides as they are.
       expect(opened.newestGroup, style).toEqual([]);
-      expect(opened.rail, style).toEqual(closed.rail);
       expect(closed.mirrored, style).toEqual([]);
 
       // The newest Thread open: all of its own tree, and nothing of the older one's.
@@ -630,7 +646,6 @@ describe("the open Thread's tree inside a Web handoff group", () => {
       expect(newest.newestGroup, style).toEqual([`${MARK}tone-full`]);
       expect(newest.mirrored, style).toEqual([]);
       expect(newest.older, style).toEqual([]);
-      expect(newest.rail, style).toEqual(closed.rail);
     }
   });
 
@@ -705,10 +720,10 @@ describe("an open older Thread of a Web handoff group", () => {
     }
   });
 
-  it("keeps a drawn older Thread's title while it is open, and draws its way in Web's own tree", async () => {
+  it("leaves out a handoff between a delegated Thread and a top-level one, which keeps its place and its way in Web's own tree", async () => {
     for (const style of STYLES) {
-      // The older Thread is a delegated Thread: Web shows it only in its parent's tree, so the
-      // group draws a row for it from the Thread tree.
+      // codexhost says the top-level `newest` continues c1, a Thread q delegated. The two stand at
+      // different levels, so they are not shown together: c1 stays in q's tree.
       const web = webSidebar(
         [
           { id: "newest", agent: "claude-code" },
@@ -727,15 +742,11 @@ describe("an open older Thread of a Web handoff group", () => {
         { open: "c1" },
       );
       await settle();
-      const group = must(web.branch("newest").querySelector(".cxh-handoff"), "group");
-      const drawn = memberRow(group, "c1");
-      expect(drawn.getAttribute("data-cxh-row-key"), style).toBe("handoff:c1");
-      expect(drawn.getAttribute("aria-current"), style).toBe("page");
-      const title = must(drawn.querySelector("[data-session-title]"), "c1's title");
-      expect(title.matches(olderTitleSelector()), style).toBe(false);
-      // The way runs in Web's own tree, where Web shows the Thread, as without the group.
+      expect(web.branch("newest").querySelector(".cxh-handoff"), style).toBeNull();
+      expect(document.querySelector(`[${MOUNT}] [data-cxh-row-key]`), style).toBeNull();
+      expect(web.branch("c1").hasAttribute(`${MARK}hidden`), style).toBe(false);
+      // The way runs in Web's own tree, where Web shows the Thread.
       expect(way(web.branch("q")), style).toEqual(["group q's children", "pass c0", "turn c1"]);
-      expect(way(group), style).toEqual([]);
       for (const stop of cleanups.splice(0)) stop();
       document.body.replaceChildren();
     }
@@ -746,6 +757,7 @@ describe("an expanded parent's agent icon inside a Web handoff group", () => {
   it("shows the mirrored parent's icon at rest and the arrow under the pointer; its button folds, the rest opens", async () => {
     for (const style of STYLES) {
       useStyles();
+      rememberExpanded("older");
       const web = webSidebar(
         [{ id: "newest", agent: "claude-code" }, { id: "other" }, OLDER],
         style,
@@ -787,6 +799,7 @@ describe("an expanded parent's agent icon inside a Web handoff group", () => {
 
   it("keeps a mirrored collapsed parent's ring around the arrow in the compact style", async () => {
     useStyles();
+    rememberExpanded("older");
     const collapsed: WebThread = { ...OLDER, expanded: false };
     const web = webSidebar(
       [{ id: "newest", agent: "claude-code" }, { id: "other" }, collapsed],
@@ -806,58 +819,464 @@ describe("an expanded parent's agent icon inside a Web handoff group", () => {
   });
 });
 
-describe("the handoff rail's ends at an expanded parent on Web", () => {
-  it("ends the arrow at the agent icon an expanded parent shows at rest, and starts each segment there", async () => {
+describe("handoffs between children of one parent on Web", () => {
+  /**
+   * p delegated a2, a3 and a1, which Web lists in that order under it, p expanded; a2 continues
+   * a1. `order` lists p's children otherwise.
+   */
+  const CHILDREN: Record<string, WebThread> = {
+    a1: { id: "a1" },
+    a2: { id: "a2", agent: "claude-code" },
+    a3: { id: "a3" },
+  };
+  const P_PARENTS = { a1: "p", a2: "p", a3: "p" };
+  const A2_CONTINUES_A1 = { a2: { sourceThreadId: "a1", createdAtMs: 20 } };
+
+  async function siblings(
+    options: { order?: readonly string[]; open?: string | null; style?: TreeStyle } = {},
+  ) {
+    const order = options.order ?? ["a2", "a3", "a1"];
+    const p: WebThread = {
+      id: "p",
+      expanded: true,
+      children: order.map((id) => must(CHILDREN[id], id)),
+    };
+    const web = webSidebar([p, { id: "other" }], options.style ?? "summary");
+    if (options.open !== undefined) web.open(options.open);
+    const host = webApi(tree(["p", "a1", "a2", "a3", "other"], A2_CONTINUES_A1, P_PARENTS), {
+      open: options.open ?? null,
+    });
+    await settle();
+    return {
+      web,
+      host,
+      group: (threadId = "a2") =>
+        must(web.branch(threadId).querySelector<HTMLElement>(":scope > .cxh-handoff"), "group"),
+      fold: () =>
+        must(document.querySelector<HTMLElement>('[data-handoff-fold="a1"]'), "the line"),
+      ended: () =>
+        ["a1", "a2", "a3"].filter((id) => web.branch(id).hasAttribute(`${MARK}guide-end`)),
+    };
+  }
+
+  /**
+   * Where the way runs in p's tree, in document order: Web's own groups and branches by their
+   * marks, the line drawn beside a host's copies and the copies by their tags.
+   */
+  function wayInP(scope: ParentNode): string[] {
+    const found: string[] = [];
+    for (const element of scope.querySelectorAll<HTMLElement>("*")) {
+      const own = [
+        element.hasAttribute(`${MARK}path`) && "group",
+        element.hasAttribute(`${MARK}path-pass`) && "pass",
+        element.hasAttribute(`${MARK}path-turn`) && "turn",
+      ].filter(Boolean);
+      if (own.length > 0) {
+        const name =
+          element.getAttribute("data-thread-branch") ??
+          `${element.parentElement?.getAttribute("data-thread-branch") ?? "?"}'s children`;
+        found.push(`${own.join("+")} ${name}`);
+      }
+      const tagged = element.getAttribute("data-cxh-path");
+      if (tagged === null) continue;
+      if (element.classList.contains("cxh-handoff"))
+        found.push(`${tagged} the line beside ${element.parentElement?.getAttribute("data-thread-branch") ?? "?"}`);
+      else if (element.classList.contains("cxh-handoff-unit"))
+        found.push(
+          `${tagged} copy of ${element.querySelector("[data-thread-branch]")?.getAttribute("data-thread-branch") ?? "?"}`,
+        );
+    }
+    return found;
+  }
+
+  it("keeps a handoff between two children next to each other under their parent, the older one folded", async () => {
     for (const style of STYLES) {
-      useStyles();
-      // A chain of three: `newest` continues `middle`, which continues `older`. The newest is
-      // Web's own row, the other two are mirrored; all three are expanded parents.
-      const middle: WebThread = { id: "middle", expanded: true, children: [{ id: "m1" }] };
-      const newest: WebThread = {
-        id: "newest",
-        agent: "claude-code",
-        expanded: true,
-        children: [{ id: "n1" }],
-      };
-      const web = webSidebar([newest, { id: "other" }, middle, OLDER], style);
-      layOut(web.list);
-      webApi(
-        tree(
-          ["newest", "n1", "other", "middle", "m1", ...OLDER_THREADS],
-          {
-            newest: { sourceThreadId: "middle", createdAtMs: 20 },
-            middle: { sourceThreadId: "older", createdAtMs: 10 },
-          },
-          { n1: "newest", m1: "middle", ...OLDER_PARENTS },
-        ),
+      const tree3 = await siblings({ style });
+      const group = tree3.group();
+      expect(group.getAttribute("data-cxh-level"), style).toBe("child");
+      expect(group.getAttribute("data-mode"), style).toBe("root");
+      // Web's own branch of the older child is hidden; the other child stays where Web shows it.
+      expect(tree3.web.branch("a1").hasAttribute(`${MARK}hidden`), style).toBe(true);
+      expect(tree3.web.branch("a3").hasAttribute(`${MARK}hidden`), style).toBe(false);
+      expect(tree3.fold().textContent, style).toBe("1 handed-off session");
+      expect(tree3.fold().getAttribute("aria-label"), style).toBe(
+        "Plan a2, 1 handed-off session, expand",
       );
-      await settle();
-      const group = must(web.branch("newest").querySelector<HTMLElement>(".cxh-handoff"), "group");
-      const units = [...group.querySelectorAll<HTMLElement>(".cxh-handoff-unit")];
+      expect(unitsIn(group), style).toEqual([]);
+
+      // Expanded, a copy of a1's branch follows the line, at a1's own level, set behind.
+      tree3.fold().click();
+      expect(unitsIn(group), style).toEqual(["recent:a1"]);
+      const copy = must(group.querySelector('[data-cxh-row-key="recent:a1"]'), "a1's copy");
+      expect(copy.getAttribute("data-thread-depth"), style).toBe("1");
+      expect(copy.hasAttribute("data-cxh-handed-off"), style).toBe(true);
       expect(
-        units.map((unit) => unit.getAttribute("data-handoff")),
+        must(copy.closest(".cxh-handoff-unit"), "unit").getAttribute("data-cxh-sibling"),
         style,
-      ).toEqual(["middle", "last"]);
-      // Every end is the middle of the Thread's own agent icon: 9px down its 32px row plus 7px.
-      expect(group.style.getPropertyValue("--cxh-icon-cy"), style).toBe("16px");
-      for (const unit of units)
-        expect(unit.style.getPropertyValue("--cxh-icon-cy"), style).toBe("16px");
-      // The arrow into the newest Thread runs up from the group, 34px down, to its icon's middle.
-      expect(group.style.getPropertyValue("--cxh-rail-head"), style).toBe("18px");
-      // The rail ends 6px before the icons, as the tree guides' elbows do.
-      const x = Number.parseFloat(group.style.getPropertyValue("--cxh-rail-x"));
-      const width = Number.parseFloat(group.style.getPropertyValue("--cxh-rail-w"));
-      expect(x + width, style).toBe(30 - 6);
-      // At rest, what stands at those ends is each Thread's agent icon, not the arrow.
-      expect(shown(web.row("newest")), style).toBe("icon");
-      expect(shown(memberRow(group, "middle")), style).toBe("icon");
-      expect(shown(memberRow(group, "older")), style).toBe("icon");
+      ).toBe("older");
       for (const stop of cleanups.splice(0)) stop();
       document.body.replaceChildren();
-      document.head
-        .querySelectorAll("style:not(:first-child)")
-        .forEach((element) => element.remove());
+      localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
     }
+  });
+
+  it("adds what waits or runs below a folded child to the line", async () => {
+    // a1, folded under a2's line, delegated a1x, which waits, and a1y, which runs; Web shows a1
+    // without them, and the Thread tree tells of them.
+    const web = webSidebar([
+      { id: "p", expanded: true, children: ["a2", "a3", "a1"].map((id) => must(CHILDREN[id], id)) },
+      { id: "other" },
+    ]);
+    expect(web.list.querySelector('[data-row-key="recent:a1x"]')).toBeNull();
+    const statuses: Record<string, string> = { a1x: "waiting", a1y: "running" };
+    const ids = ["p", "a1", "a2", "a3", "a1x", "a1y", "other"];
+    webApi(
+      threadTreeSnapshotSchema.parse({
+        revision: 1,
+        parents: { ...P_PARENTS, a1x: "a1", a1y: "a1" },
+        handoffs: A2_CONTINUES_A1,
+        nodes: Object.fromEntries(
+          ids.map((id) => [
+            id,
+            { harnessId: "codex", title: `Plan ${id}`, status: statuses[id] ?? "idle", archived: false },
+          ]),
+        ),
+        truncated: false,
+      }),
+    );
+    await settle();
+    const line = must(document.querySelector<HTMLElement>('[data-handoff-fold="a1"]'), "the line");
+    expect(line.textContent).toBe("1 handed-off session · children: 1 waiting · 1 running");
+    line.click();
+    expect(line.textContent).toBe("Collapse handed-off sessions");
+  });
+
+  it("shows the chain where an older child stands when Web lists that one first", async () => {
+    const tree3 = await siblings({ order: ["a1", "a3", "a2"] });
+    const anchor = tree3.web.branch("a1");
+    expect(anchor.hasAttribute(`${MARK}anchor`)).toBe(true);
+    expect(tree3.web.branch("a2").hasAttribute(`${MARK}hidden`)).toBe(true);
+    const group = tree3.group("a1");
+    expect(group.getAttribute("data-mode")).toBe("virtual");
+    expect(unitsIn(group)).toEqual(["recent:a2"]);
+    tree3.fold().click();
+    expect(unitsIn(group)).toEqual(["recent:a2", "recent:a1"]);
+    expect(
+      [...group.querySelectorAll(".cxh-handoff-unit")].map((unit) =>
+        unit.getAttribute("data-cxh-sibling"),
+      ),
+    ).toEqual(["head", "older"]);
+  });
+
+  it("ends the parent's guide at the last child shown, never past it", async () => {
+    // a1 is Web's last child, and hidden: a3, the last one shown, ends the guide at its elbow, as
+    // Web ends its last child's. The host's own guide ends at its elbow too; the line beside the
+    // copies runs on from there.
+    const between = await siblings();
+    expect(between.ended()).toEqual(["a2", "a3"]);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    // Web lists the host last but for the hidden child.
+    const last = await siblings({ order: ["a3", "a2", "a1"] });
+    expect(last.ended()).toEqual(["a2"]);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    // Web's last child is shown: Web ends the guide there itself.
+    const lastShown = await siblings({ order: ["a2", "a1", "a3"] });
+    expect(lastShown.ended()).toEqual(["a2"]);
+  });
+
+  /**
+   * Web's layout: rows 32px high, the list 12px in; p's icon 8px into its row, its children's icons
+   * a level further in, 32px; each 14px icon 9px down its row. A Role Thread's 22px round avatar
+   * stands over the same place, 4px down and 28px in at a child's level, its 70px label after it.
+   * A title starts 54px into a child's row, or after a Role's label, 130px in. Web's summary line
+   * of a collapsed child sits under its row, 46px in with 8px of padding, so its words start where
+   * its title does, or with a Role, under the label, 54px in. The group of p's children 34px down
+   * p's branch; in a host's branch, the line 34px down, 24px high, and each copy 34px below the
+   * one before, after a 2px gap.
+   */
+  const placeIn = (list: HTMLElement) => (element: HTMLElement): Box | undefined => {
+    if (element === list) return undefined;
+    const branch = element.getAttribute("data-thread-branch");
+    const row = element.closest<HTMLElement>("[data-row-key], [data-cxh-row-key]");
+    const depth = row?.getAttribute("data-thread-depth") === "0" ? 0 : 1;
+    if (element.hasAttribute("data-harness-id"))
+      return { top: 9, left: depth === 0 ? 8 : 32, height: 14, width: 14, parent: row };
+    if (element.hasAttribute("data-role-avatar"))
+      return { top: 4, left: depth === 0 ? 4 : 28, height: 22, width: 22, parent: row };
+    if (element.hasAttribute("data-role-badge"))
+      return { top: 8, left: depth === 0 ? 30 : 54, height: 16, width: 70, parent: row };
+    const role = row?.querySelector("[data-role-badge]") != null;
+    if (element.hasAttribute("data-session-title"))
+      return { top: 6, left: (depth === 0 ? 30 : 54) + (role ? 76 : 0), height: 20, width: 100, parent: row };
+    if (element.hasAttribute("data-thread-summary"))
+      return { top: 32, left: (depth === 0 ? 22 : 46), height: 22, width: 160, parent: row };
+    if (element.getAttribute("role") === "treeitem")
+      return { top: 0, left: 0, height: 32, parent: element.closest<HTMLElement>("[data-thread-branch]") };
+    if (element.classList.contains("cxh-handoff")) {
+      const units = element.querySelectorAll(".cxh-handoff-unit").length;
+      return { top: 34, left: 0, height: 24 + 34 * units, parent: element.parentElement };
+    }
+    if (element.classList.contains("cxh-handoff-fold"))
+      return { top: 0, left: 0, height: 24, parent: element.parentElement };
+    if (element.classList.contains("cxh-handoff-unit")) {
+      const index = [...(element.parentElement?.querySelectorAll(".cxh-handoff-unit") ?? [])].indexOf(element);
+      return { top: 26 + 34 * index, left: 0, height: 32, parent: element.parentElement };
+    }
+    if (branch !== null || element.getAttribute("role") === "group")
+      return { top: 0, left: 0, height: 0, parent: element.parentElement };
+    return undefined;
+  };
+
+  /** p's children as Role Threads: each row shows its Role's avatar and label, no agent icon. */
+  const roleChildren = (order: readonly string[]) =>
+    order.map((id) => ({ ...must(CHILDREN[id], id), role: `Role ${id}` }));
+
+  /** The rule that sets an older Thread's icon back, as web.css writes it. */
+  function fadeSelector(): string {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const fades = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(
+      ([, selector = "", body = ""]) =>
+        selector.includes("[data-cxh-handed-off]") && /opacity:\s*0\.45/u.test(body),
+    );
+    expect(fades).toHaveLength(1);
+    return must(fades[0]?.[1], "fade rule").replace(/\s+/gu, " ").trim();
+  }
+
+  it("runs the parent's guide beside the line and the copies, measured from the rows as laid out", async () => {
+    for (const [order, followed] of [
+      [["a2", "a3", "a1"], true],
+      [["a3", "a2", "a1"], false],
+    ] as const) {
+      const web = webSidebar([
+        { id: "p", expanded: true, children: order.map((id) => must(CHILDREN[id], id)) },
+        { id: "other" },
+      ]);
+      layOut(web.list, placeIn(web.list));
+      webApi(tree(["p", "a1", "a2", "a3", "other"], A2_CONTINUES_A1, P_PARENTS));
+      await settle();
+      const group = must(web.branch("a2").querySelector<HTMLElement>(":scope > .cxh-handoff"), "group");
+      const value = (name: string, element: HTMLElement = group) =>
+        element.style.getPropertyValue(name);
+      // The stem of p's guide, where Web's leaves p's icon, and the elbows as wide as Web's.
+      expect(value("--cxh-guide-x"), order.join()).toBe("15.5px");
+      expect(value("--cxh-elbow-w"), order.join()).toBe("10.5px");
+      // Folded: the line runs on from where the host's elbow leaves the stem, 5px above its icon's
+      // middle, to the next child Web shows, past the gap; nowhere when none follows.
+      expect(group.hasAttribute("data-cxh-lead"), order.join()).toBe(followed);
+      expect(value("--cxh-lead-top"), order.join()).toBe(followed ? "-23px" : "");
+      expect(value("--cxh-lead-h"), order.join()).toBe(followed ? "49px" : "");
+
+      // Expanded: down to the copy of a1, whose own guide turns into its icon.
+      must(document.querySelector<HTMLElement>('[data-handoff-fold="a1"]'), "line").click();
+      await settle();
+      expect(group.hasAttribute("data-cxh-lead"), order.join()).toBe(true);
+      expect(value("--cxh-lead-top"), order.join()).toBe("-23px");
+      expect(value("--cxh-lead-h"), order.join()).toBe("49px");
+      const unit = must(group.querySelector<HTMLElement>(".cxh-handoff-unit"), "a1's unit");
+      expect(value("--cxh-icon-cy", unit), order.join()).toBe("16px");
+      // The last copy ends the guide at its elbow when no child Web shows follows.
+      expect(unit.getAttribute("data-cxh-guide"), order.join()).toBe(followed ? null : "end");
+      for (const stop of cleanups.splice(0)) stop();
+      document.body.replaceChildren();
+      localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+    }
+  });
+
+  it("runs the guide beside Role children from their avatars, where Web shows no agent icon", async () => {
+    // a2 continues a1, both Role Threads, as is a3 after them: no row has an agent icon, and each
+    // avatar's middle is 15px down its row, a pixel above where an agent icon's is.
+    const web = webSidebar([{ id: "p", expanded: true, children: roleChildren(["a2", "a3", "a1"]) }, { id: "other" }]);
+    expect(web.row("p").querySelector("[data-harness-id]")).not.toBeNull();
+    expect(web.row("a2").querySelector("[data-harness-id]")).toBeNull();
+    layOut(web.list, placeIn(web.list));
+    webApi(tree(["p", "a1", "a2", "a3", "other"], A2_CONTINUES_A1, P_PARENTS));
+    await settle();
+    const group = must(web.branch("a2").querySelector<HTMLElement>(":scope > .cxh-handoff"), "group");
+    const value = (name: string, element: HTMLElement = group) => element.style.getPropertyValue(name);
+    // Folded: the stem runs on beside the line from where a2's elbow leaves it, 5px above its
+    // avatar's middle, to a3's branch past the gap.
+    expect(group.hasAttribute("data-cxh-lead")).toBe(true);
+    expect(value("--cxh-lead-top")).toBe("-24px");
+    expect(value("--cxh-lead-h")).toBe("50px");
+
+    // Expanded: on down to the copy of a1, whose own guide turns into its avatar's middle.
+    must(document.querySelector<HTMLElement>('[data-handoff-fold="a1"]'), "line").click();
+    await settle();
+    expect(group.hasAttribute("data-cxh-lead")).toBe(true);
+    expect(value("--cxh-lead-top")).toBe("-24px");
+    expect(value("--cxh-lead-h")).toBe("50px");
+    const unit = must(group.querySelector<HTMLElement>(".cxh-handoff-unit"), "a1's unit");
+    expect(value("--cxh-icon-cy", unit)).toBe("15px");
+  });
+
+  it("sets an older Role child's avatar back as an agent icon, but not while it is open or under the pointer", async () => {
+    const fade = fadeSelector();
+    const shownChildren = async (open: string | null) => {
+      const web = webSidebar([{ id: "p", expanded: true, children: roleChildren(["a2", "a3", "a1"]) }, { id: "other" }]);
+      web.open(open);
+      layOut(web.list, placeIn(web.list));
+      webApi(tree(["p", "a1", "a2", "a3", "other"], A2_CONTINUES_A1, P_PARENTS), { open });
+      await settle();
+      const line = must(document.querySelector<HTMLElement>('[data-handoff-fold="a1"]'), "line");
+      if (line.getAttribute("aria-expanded") !== "true") line.click();
+      await settle();
+      const copy = must(document.querySelector<HTMLElement>('[data-cxh-row-key="recent:a1"]'), "a1's copy");
+      return { web, copy, avatar: must(copy.querySelector("[data-role-avatar]"), "a1's avatar") };
+    };
+
+    const { web, copy, avatar } = await shownChildren(null);
+    // The avatar stands for the agent icon a Role row has not got, and fades as one would; the
+    // Role's label keeps its look, as do the rows Web shows itself.
+    expect(avatar.matches(fade)).toBe(true);
+    expect(must(copy.querySelector("[data-role-badge]"), "a1's label").matches(fade)).toBe(false);
+    expect(must(web.row("a2").querySelector("[data-role-avatar]"), "a2's avatar").matches(fade)).toBe(false);
+    expect(must(web.row("a3").querySelector("[data-role-avatar]"), "a3's avatar").matches(fade)).toBe(false);
+    // Under the pointer it comes forward, as the title does.
+    pointAt(must(copy.querySelector("[data-session-title]"), "a1's title"));
+    expect(avatar.matches(fade)).toBe(false);
+    pointAt(must(copy.querySelector("[data-session-title]"), "a1's title"), "mouseout");
+    pointAt(document.body);
+    expect(avatar.matches(fade)).toBe(true);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+    localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+
+    // Open, it keeps its look.
+    const open = await shownChildren("a1");
+    expect(open.copy.getAttribute("aria-current")).toBe("page");
+    expect(open.avatar.matches(fade)).toBe(false);
+  });
+
+  it("starts the line where Web starts a summary line: at a Role's label, else at the title", async () => {
+    for (const [children, start] of [
+      [roleChildren(["a2", "a3", "a1"]), "54px"],
+      [["a2", "a3", "a1"].map((id) => must(CHILDREN[id], id)), "54px"],
+    ] as const) {
+      const web = webSidebar([{ id: "p", expanded: true, children }, { id: "other" }]);
+      layOut(web.list, placeIn(web.list));
+      webApi(tree(["p", "a1", "a2", "a3", "other"], A2_CONTINUES_A1, P_PARENTS));
+      await settle();
+      const group = must(web.branch("a2").querySelector<HTMLElement>(":scope > .cxh-handoff"), "group");
+      // A Role child's title starts after its label, 130px in; Web starts a summary line under the
+      // label, 54px in, and under the title where there is no label.
+      const role = web.row("a2").querySelector("[data-role-badge]") !== null;
+      expect(group.style.getPropertyValue("--cxh-title-x"), role ? "Role" : "plain").toBe(start);
+      for (const stop of cleanups.splice(0)) stop();
+      document.body.replaceChildren();
+      localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+    }
+  });
+
+  it("lines the line up with Web's own summary line where the newest Thread shows one", async () => {
+    // a2, a collapsed Role parent, shows Web's summary line in the summary style, its words 12px
+    // into it here, 58px into the row; in the compact style it shows none.
+    for (const [style, start] of [
+      ["summary", "58px"],
+      ["ring", "54px"],
+    ] as const) {
+      const a2: WebThread = { id: "a2", role: "Role a2", children: [{ id: "a2c" }] };
+      const web = webSidebar(
+        [{ id: "p", expanded: true, children: [a2, ...roleChildren(["a3", "a1"])] }, { id: "other" }],
+        style,
+      );
+      const summary = web.row("a2").querySelector<HTMLElement>("[data-thread-summary]");
+      expect(summary !== null, style).toBe(style === "summary");
+      summary?.style.setProperty("padding-left", "12px");
+      layOut(web.list, placeIn(web.list));
+      webApi(tree(["p", "a1", "a2", "a3", "a2c", "other"], A2_CONTINUES_A1, { ...P_PARENTS, a2c: "a2" }));
+      await settle();
+      const group = must(web.branch("a2").querySelector<HTMLElement>(":scope > .cxh-handoff"), "group");
+      expect(group.style.getPropertyValue("--cxh-title-x"), style).toBe(start);
+      for (const stop of cleanups.splice(0)) stop();
+      document.body.replaceChildren();
+      localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+    }
+  });
+
+  it("draws the way to an open older child through the guides shown, and expands its chain", async () => {
+    // The older child open: its chain expands, the way passes the host and runs down the line
+    // into the copy; a3 below it and Web's own hidden branch of a1 stay off the way.
+    const older = await siblings({ open: "a1" });
+    expect(unitsIn(older.group())).toEqual(["recent:a1"]);
+    expect(wayInP(document)).toEqual([
+      "group p's children",
+      "pass a2",
+      "pass the line beside a2",
+      "turn copy of a1",
+    ]);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+    localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+
+    // A child Web shows after the host: the way passes the host, the line and the copies.
+    rememberExpanded("a1");
+    const after = await siblings({ open: "a3" });
+    expect(wayInP(document)).toEqual([
+      "group p's children",
+      "pass a2",
+      "pass the line beside a2",
+      "pass copy of a1",
+      "turn a3",
+    ]);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+    localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+
+    // The newest child: the way turns into the host; the line and the copies are off it.
+    rememberExpanded("a1");
+    const newest = await siblings({ open: "a2" });
+    expect(wayInP(document)).toEqual(["group p's children", "turn a2"]);
+  });
+
+  it("paints the line and the copies' guides in the tree's tone, and the way in the path color", () => {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].map(([, selector = "", body = ""]) => ({
+      selector: selector.replace(/\s+/gu, " ").trim(),
+      body,
+    }));
+    const find = (pick: (selector: string) => boolean) =>
+      rules.filter(({ selector }) => pick(selector)).map(({ body }) => body.replace(/\s+/gu, " "));
+    // Web's own branch marked to end its guide: as Web ends its last child's.
+    const [end] = find(
+      (selector) => selector.includes(`${MARK}guide-end`) && selector.endsWith("::before"),
+    );
+    expect(must(end, "guide end rule")).toContain(
+      "bottom: calc(100% - var(--dsh-thread-icon-center-y, 16px));",
+    );
+    expect(end).toContain("mask-size: 1px calc(100% - 8px), 100% 8px;");
+    // The line and the copies' guides take the tree's tone, or Web's guide color.
+    const lead = find((selector) =>
+      selector
+        .split(",")
+        .some((part) => part.trim() === '[data-cxh-level="child"][data-cxh-lead]::before'),
+    ).join(" ");
+    expect(lead).toMatch(/background: var\(--cxh-tone, var\(--dsw-alias-border-l2/u);
+    expect(find((selector) => selector.includes('[data-cxh-path="pass"]') && selector.includes("data-cxh-lead")).join()).toContain(
+      "background: var(--cxh-path)",
+    );
+    expect(
+      find((selector) => selector.includes('[data-cxh-sibling="older"]') && selector.includes('[data-cxh-path="turn"]')).join(),
+    ).toContain("var(--cxh-path)");
+  });
+
+  it("leaves Web's tree exactly as it was when turned off", async () => {
+    const web = webSidebar([
+      { id: "p", expanded: true, children: ["a2", "a3", "a1"].map((id) => must(CHILDREN[id], id)) },
+      { id: "other" },
+    ]);
+    web.open("a1");
+    const before = document.body.innerHTML;
+    const host = webApi(tree(["p", "a1", "a2", "a3", "other"], A2_CONTINUES_A1, P_PARENTS), {
+      open: "a1",
+    });
+    await settle();
+    expect(document.querySelector(".cxh-handoff")).not.toBeNull();
+    host.stop();
+    expect(document.body.innerHTML).toBe(before);
   });
 });
 

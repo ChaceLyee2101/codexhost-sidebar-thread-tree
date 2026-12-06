@@ -9,9 +9,16 @@
  *
  * Trees whose roots continue one another after a context handoff form a handoff group: the trees
  * stand next to each other at their own level, the one that received context most recently
- * first. A group is placed like a tree, where its topmost member in the list stands.
+ * first. A group is placed like a tree, where its topmost member in the list stands. Its older
+ * trees fold under the newest one's own until its chain is expanded. Children of one parent that
+ * continue one another stand together the same way among that parent's children.
  */
-import { handoffChains, type HandoffLink } from "./handoff.js";
+import {
+  handoffChainKey,
+  handoffChains,
+  type HandedOffCounts,
+  type HandoffLink,
+} from "./handoff.js";
 
 export type SidebarThreadTreeStatus = "pending" | "running" | "unknown" | "idle";
 
@@ -71,6 +78,13 @@ interface Below {
   firstUnread: string | undefined;
 }
 
+/** The older Threads of a handoff chain, folded under its newest Thread unless expanded. */
+export interface SidebarThreadTreeHandoffFold extends HandedOffCounts {
+  /** The Thread the chain started from (`handoffChainKey`), which names the chain. */
+  chainKey: string;
+  expanded: boolean;
+}
+
 export interface SidebarThreadTreeNode {
   threadId: string;
   /** 1 for a direct child of the root. */
@@ -84,6 +98,10 @@ export interface SidebarThreadTreeNode {
   /** Most urgent state below this one. */
   rollup: SidebarThreadTreeStatus;
   activity: SidebarThreadTreeActivity;
+  /** The Thread is the newest of a chain of handoffs among its siblings, which folds the others. */
+  handoffFold?: SidebarThreadTreeHandoffFold;
+  /** The Thread is an older one of such a chain, shown while the chain is expanded. */
+  handedOff?: true;
 }
 
 export interface SidebarThreadTreeRoot {
@@ -107,17 +125,23 @@ export interface SidebarThreadTreeRowInput {
   list: string;
 }
 
+/** A tree, and the trees of the Threads it continues after context handoffs, folded or not. */
+interface SidebarThreadTreeGroupPlan {
+  tree: SidebarThreadTreeRoot;
+  /** The trees of the Threads `tree` continues, in display order, at its level. */
+  handoff?: SidebarThreadTreeRoot[];
+  /** Whether those trees show under `tree`'s own, and what they hold. */
+  handoffFold?: SidebarThreadTreeHandoffFold;
+}
+
 export type SidebarThreadTreeRowPlan =
-  /**
-   * The row is the root and shows its tree. With `handoff`, the trees of the Threads it continues
-   * follow it, at its level.
-   */
-  | { kind: "root"; tree: SidebarThreadTreeRoot; handoff?: SidebarThreadTreeRoot[] }
+  /** The row is the root and shows its tree, with its handoff group's older trees. */
+  | ({ kind: "root" } & SidebarThreadTreeGroupPlan)
   /**
    * The row is the topmost member of a tree whose root row is elsewhere or not mounted, or of a
    * handoff group that does not start with this row's Thread.
    */
-  | { kind: "virtual"; tree: SidebarThreadTreeRoot; handoff?: SidebarThreadTreeRoot[] }
+  | ({ kind: "virtual" } & SidebarThreadTreeGroupPlan)
   /** The row's Thread is shown in a tree or handoff group above it in the same list. */
   | { kind: "hidden"; rootId: string }
   | { kind: "plain" };
@@ -130,6 +154,12 @@ interface SidebarThreadTreeIndex {
   showable(threadId: string): boolean;
   /** Each Thread's children that can be shown, in display order. */
   childrenOf: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Where a Thread stands for its handoffs: under its parent when the trees show it there, at the
+   * top level (`undefined`) otherwise. A Thread that is not shown, such as an archived one, stands
+   * where it would, so a chain stays joined through it.
+   */
+  scopeOf(threadId: string): string | undefined;
 }
 
 function indexSidebarThreadTree(
@@ -178,7 +208,24 @@ function indexSidebarThreadTree(
         (left < right ? -1 : left > right ? 1 : 0),
     );
   }
-  return { parentOf, showable, childrenOf };
+  const scopeOf = (threadId: string): string | undefined => {
+    const parentId = parentOf(threadId);
+    return parentId !== undefined && showable(parentId) ? parentId : undefined;
+  };
+  return { parentOf, showable, childrenOf, scopeOf };
+}
+
+/**
+ * The chains of handoffs the trees show, each in display order, the newest Thread first: at the
+ * top level, and among the children of each parent, as `planSidebarThreadTree` places them.
+ */
+export function sidebarThreadTreeHandoffChains(input: {
+  parents: Readonly<Record<string, string>>;
+  threads: ReadonlyMap<string, SidebarThreadTreeThread>;
+  handoffs: readonly HandoffLink[];
+}): string[][] {
+  const { showable, scopeOf } = indexSidebarThreadTree(input.parents, input.threads);
+  return handoffChains(input.handoffs, showable, scopeOf);
 }
 
 /**
@@ -233,8 +280,10 @@ export function sidebarThreadTreeWay(
 /**
  * Plans every mounted row. Threads the Host has not described and archived Threads are left out
  * of trees, with everything below them; such a Thread's descendants form their own trees. A
- * Thread whose ancestry loops is left as it is. A handoff joins the trees of two Threads that
- * are shown at the top level; a Thread shown under a parent stays in its parent's tree.
+ * Thread whose ancestry loops is left as it is. A handoff joins two Threads shown at the same
+ * level: the trees of two top-level Threads into a handoff group, or two children of one parent
+ * next to each other among its children, where the topmost of them stands. Either way the newest
+ * Thread comes first, and the older ones after its own tree while their chain is expanded.
  */
 export function planSidebarThreadTree(input: {
   parents: Readonly<Record<string, string>>;
@@ -242,9 +291,14 @@ export function planSidebarThreadTree(input: {
   rows: readonly SidebarThreadTreeRowInput[];
   expanded(threadId: string): boolean;
   handoffs?: readonly HandoffLink[];
+  /** Whether a handoff chain shows its older Threads, by the Thread it started from. */
+  handoffExpanded?(chainKey: string): boolean;
 }): Map<string, SidebarThreadTreeRowPlan> {
   const { threads } = input;
-  const { parentOf, showable, childrenOf } = indexSidebarThreadTree(input.parents, threads);
+  const { parentOf, showable, childrenOf, scopeOf } = indexSidebarThreadTree(
+    input.parents,
+    threads,
+  );
   /** Desktop's rows show a running or waiting Thread's state instead of its unread mark. */
   const unreadOf = (threadId: string): boolean => {
     const thread = threads.get(threadId);
@@ -261,6 +315,53 @@ export function planSidebarThreadTree(input: {
     return current;
   };
 
+  /** Whether a chain shows its older Threads, by the Thread it started from. */
+  const foldExpanded = (chain: readonly string[]): boolean =>
+    input.handoffExpanded?.(handoffChainKey(chain)) === true;
+
+  /**
+   * The fold of a chain's older Threads: how many there are and how many of them run, wait or are
+   * unread, as their rows would show them; and how many Threads below them wait or run, as each of
+   * their summary lines counts them (`older`, their trees or nodes, laid out).
+   */
+  const foldOf = (
+    chain: readonly string[],
+    older: readonly { activity: SidebarThreadTreeActivity }[],
+  ): SidebarThreadTreeHandoffFold => {
+    let running = 0;
+    let pending = 0;
+    let unread = 0;
+    for (const threadId of chain.slice(1)) {
+      const status = threads.get(threadId)?.status ?? "idle";
+      if (status === "running") running += 1;
+      else if (status === "pending") pending += 1;
+      if (unreadOf(threadId)) unread += 1;
+    }
+    const children = { pending: 0, running: 0 };
+    for (const { activity } of older) {
+      children.pending += activity.pending;
+      children.running += activity.running;
+    }
+    return {
+      chainKey: handoffChainKey(chain),
+      expanded: foldExpanded(chain),
+      count: chain.length - 1,
+      running,
+      pending,
+      unread,
+      children,
+    };
+  };
+
+  const chains = handoffChains(input.handoffs ?? [], showable, scopeOf);
+  /** Each chain of handoffs among the children of one parent, by each of its Threads. */
+  const chainOfChild = new Map<string, readonly string[]>();
+  for (const chain of chains) {
+    const [newest] = chain;
+    if (newest === undefined || scopeOf(newest) === undefined) continue;
+    for (const threadId of chain) chainOfChild.set(threadId, chain);
+  }
+
   const walk = (
     parentId: string,
     depth: number,
@@ -272,7 +373,8 @@ export function planSidebarThreadTree(input: {
     const statuses: SidebarThreadTreeStatus[] = [];
     let firstPending: string | undefined;
     let firstUnread: string | undefined;
-    for (const childId of childrenOf.get(parentId) ?? []) {
+    /** Lays out a child and its tree; `show` says whether it is drawn. */
+    const visit = (childId: string, show: boolean, handedOff = false): SidebarThreadTreeNode => {
       const status = threads.get(childId)?.status ?? "idle";
       const childUnread = unreadOf(childId);
       const expanded = input.expanded(childId);
@@ -285,9 +387,10 @@ export function planSidebarThreadTree(input: {
         expanded,
         rollup: "idle",
         activity: { running: 0, pending: 0, unread: 0 },
+        ...(handedOff ? { handedOff: true as const } : {}),
       };
-      if (emit) out.push(node);
-      const below = walk(childId, depth + 1, emit && expanded, out);
+      if (show) out.push(node);
+      const below = walk(childId, depth + 1, show && expanded, out);
       node.descendants = below.count;
       node.rollup = mostUrgentSidebarThreadStatus(below.statuses);
       node.activity = activityOf(below);
@@ -297,6 +400,28 @@ export function planSidebarThreadTree(input: {
       // In display order a Thread comes before the Threads below it.
       firstPending ??= status === "pending" ? childId : below.firstPending;
       firstUnread ??= childUnread ? childId : below.firstUnread;
+      return node;
+    };
+    const placedChains = new Set<readonly string[]>();
+    for (const childId of childrenOf.get(parentId) ?? []) {
+      const chain = chainOfChild.get(childId);
+      if (!chain) {
+        visit(childId, emit);
+        continue;
+      }
+      // A chain stands where its topmost child stands: its newest Thread with its own tree, then
+      // its older ones while the chain is expanded, each with its own tree. They are counted
+      // either way.
+      if (placedChains.has(chain)) continue;
+      placedChains.add(chain);
+      const [newest, ...older] = chain;
+      if (newest === undefined) continue;
+      const head = visit(newest, emit);
+      const shown = emit && foldExpanded(chain);
+      head.handoffFold = foldOf(
+        chain,
+        older.map((threadId) => visit(threadId, shown, true)),
+      );
     }
     return { count, statuses, unread, firstPending, firstUnread };
   };
@@ -323,24 +448,27 @@ export function planSidebarThreadTree(input: {
     return tree;
   };
 
-  /** Each handoff group's trees in display order, by the root of each of its trees. */
-  const groups = new Map<string, SidebarThreadTreeRoot[]>();
-  const chains = handoffChains(
-    input.handoffs ?? [],
-    (threadId) => showable(threadId) && topOf(threadId) === threadId,
-  );
+  /** Each handoff group's trees in display order and its fold, by the root of each tree. */
+  const groups = new Map<
+    string,
+    { units: SidebarThreadTreeRoot[]; fold: SidebarThreadTreeHandoffFold }
+  >();
   for (const chain of chains) {
+    const [newest] = chain;
+    // Chains of children are laid out in their parent's tree.
+    if (newest === undefined || scopeOf(newest) !== undefined) continue;
     const units = chain.map(treeOf);
-    for (const unit of units) groups.set(unit.threadId, units);
+    const group = { units, fold: foldOf(chain, units.slice(1)) };
+    for (const unit of group.units) groups.set(unit.threadId, group);
   }
 
   const plans = new Map<string, SidebarThreadTreeRowPlan>();
   const placed = new Set<string>();
   for (const row of input.rows) {
     const rootId = topOf(row.threadId);
-    const units = showable(rootId) ? groups.get(rootId) : undefined;
-    const head = units?.[0];
-    if (units && head) {
+    const handoff = showable(rootId) ? groups.get(rootId) : undefined;
+    const head = handoff?.units[0];
+    if (handoff && head) {
       const group = `${row.list}\u0000${head.threadId}`;
       if (placed.has(group)) {
         plans.set(row.key, { kind: "hidden", rootId: head.threadId });
@@ -350,7 +478,8 @@ export function planSidebarThreadTree(input: {
       plans.set(row.key, {
         kind: row.threadId === head.threadId ? "root" : "virtual",
         tree: head,
-        handoff: units.slice(1),
+        handoff: handoff.units.slice(1),
+        handoffFold: handoff.fold,
       });
       continue;
     }

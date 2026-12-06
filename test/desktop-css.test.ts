@@ -32,15 +32,22 @@ describe("desktop summary CSS", () => {
   });
 });
 
-describe("desktop handoff fold pill CSS", () => {
-  it("stays clickable inside a native pointer-events:none row and stops breathing under reduced motion", () => {
+describe("desktop handoff fold CSS", () => {
+  it("keeps the line of a handoff chain clickable, in the look of the summary line", () => {
     const css = readFileSync(new URL("../src/desktop.css", import.meta.url), "utf8");
-    const pillRule = css.match(/\.cxh-handoff-pill\s*\{([\s\S]*?)\}/u)?.[1];
+    const rule = (selector: string) =>
+      css.match(new RegExp(`(?:^|\\n)${selector.replaceAll(".", "\\.")}\\s*\\{([\\s\\S]*?)\\}`, "u"))?.[1];
+    const fold = rule(".cxh-tree-handoff-summary");
 
-    expect(pillRule).toContain("all: unset;");
-    expect(pillRule).toContain("pointer-events: auto;");
-    expect(css).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.cxh-handoff-dot\[data-dot-state="running"\][\s\S]*?animation:\s*none;/u,
+    expect(fold).toContain("all: unset;");
+    expect(fold).toContain("pointer-events: auto;");
+    // As the summary line: 11px text in the tertiary color, starting under the newest title.
+    expect(fold).toContain("font-size: 11px;");
+    expect(fold).toContain("line-height: 18px;");
+    expect(fold).toMatch(/color:\s*var\(--color-text-tertiary/u);
+    expect(fold).toContain(
+      "margin-inline-start: calc(var(--cxh-summary-start, 46px) + var(--cxh-indent, 0px));",
     );
+    expect(css).toMatch(/\.cxh-tree-handoff-summary:focus-visible\s*\{/u);
   });
 });

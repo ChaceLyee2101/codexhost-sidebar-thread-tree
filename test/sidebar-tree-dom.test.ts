@@ -37,48 +37,13 @@ import {
 } from "../src/thread-links.js";
 import {
   SIDEBAR_THREAD_TREE_EXPANDED_KEY,
+  SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY,
+  SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS,
   activate,
   type ExpandedStorage,
   type SidebarThreadTreeOptions,
 } from "../src/sidebar-tree.js";
 import { normalized, usePseudoPaint } from "./pseudo-paint.js";
-
-it("does not repeat a visible project tree on a recent child's native row", () => {
-  const h = createHarness();
-  const project = document.createElement("div"),
-    recent = document.createElement("div");
-  project.setAttribute("data-app-action-sidebar-project-list-id", "example-project");
-  recent.setAttribute("data-sidebar-project-container-id", "chats");
-  recent.setAttribute("data-app-action-sidebar-section", "");
-  recent.setAttribute("data-app-action-sidebar-section-heading", "Recents");
-  document.body.append(project, recent);
-  const parent = makeListRow(project, "p", "Parent"),
-    child = makeListRow(recent, "c", "Child");
-  h.setRows([child.row, parent.row]);
-  const show = (status: "idle" | "running") =>
-    h.setTree({
-      revision: 1,
-      truncated: false,
-      parents: { c: "p" },
-      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, status, "Child") },
-    });
-  show("idle");
-  expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
-  must(
-    parent.item.querySelector<HTMLButtonElement>("[data-codexhost-sidebar-tree-toggle]"),
-  ).click();
-  expect(parent.item.querySelector(".cxh-tree-children")?.textContent).toContain("Child");
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
-  show("running");
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
-  show("idle");
-  h.setRows([child.row]);
-  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
-  expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
-  h.dispose();
-  expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
-});
 
 it("updates real SSH parent rows when remote delegations arrive, finish, disappear or reconnect", () => {
   const hostId = "remote-ssh-discovered:example";
@@ -121,7 +86,7 @@ it("updates real SSH parent rows when remote delegations arrive, finish, disappe
   const hidden = () => c.item.hasAttribute("data-cx-sidebar-thread-tree-hidden");
   emit(tree("idle", false));
   expect(hidden()).toBe(false);
-  c.row.element.setAttribute("aria-busy","true");
+  c.row.element.setAttribute("aria-busy", "true");
   emit(tree("running"));
   expect(hidden()).toBe(false);
   expect(p.row.element.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).not.toBeNull();
@@ -170,7 +135,14 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function createHarness(
   options: SidebarThreadTreeOptions = {},
-  host: { omitScopedCapability?: boolean; unreadThrows?: boolean; watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
+  host: {
+    omitScopedCapability?: boolean;
+    unreadThrows?: boolean;
+    watchUnread?: boolean;
+    storage?: DesktopExtensionStorageApi;
+    onHarnessChange?: DesktopExtensionApiV1["harnesses"]["onChange"];
+    watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"];
+  } = {},
 ) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
@@ -184,7 +156,9 @@ function createHarness(
   const api: DesktopExtensionApiV1 = {
     id: "sidebar-thread-tree",
     apiVersion: 1,
-    ...(host.watchHostTree && !host.omitScopedCapability ? { capabilities: { hostScopedThreads: true as const } } : {}),
+    ...(host.watchHostTree && !host.omitScopedCapability
+      ? { capabilities: { hostScopedThreads: true as const } }
+      : {}),
     signal: abort.signal,
     sidebar: {
       observeRows(cb) {
@@ -195,7 +169,7 @@ function createHarness(
       },
     },
     threads: {
-      ...(host.watchHostTree ? {watchHostTree:host.watchHostTree} : {}),
+      ...(host.watchHostTree ? { watchHostTree: host.watchHostTree } : {}),
       watchTree(cb) {
         onTree = cb;
         return () => {
@@ -204,18 +178,32 @@ function createHarness(
       },
       ...(host.watchUnread
         ? {
-            watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void, options?: {hostId?:string}) {
-              if(host.unreadThrows) throw new Error("optional unread unavailable");
-              let last:DesktopThreadUnreadSnapshot | undefined;
+            watchUnread(
+              threadIds: readonly string[],
+              cb: (s: DesktopThreadUnreadSnapshot) => void,
+              options?: { hostId?: string },
+            ) {
+              if (host.unreadThrows) throw new Error("optional unread unavailable");
+              let last: DesktopThreadUnreadSnapshot | undefined;
               const subscription: UnreadSubscription = {
                 ids: [...threadIds],
                 host: options?.hostId ?? "local",
-                deliver(values) {if(subscription.stopped || last && threadIds.every(id=>last?.[id]===values[id]))return;last=values;cb(values);},
+                deliver(values) {
+                  if (
+                    subscription.stopped ||
+                    (last && threadIds.every((id) => last?.[id] === values[id]))
+                  )
+                    return;
+                  last = values;
+                  cb(values);
+                },
                 stopped: false,
               };
               unreadSubscriptions.push(subscription);
               // codexhost reports every Thread as unknown at once, then the native state.
-              subscription.deliver(Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))));
+              subscription.deliver(
+                Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))),
+              );
               return () => {
                 subscription.stopped = true;
               };
@@ -225,6 +213,7 @@ function createHarness(
     },
     navigate: { openThread },
     harnesses: {
+      ...(host.onHarnessChange ? { onChange: host.onHarnessChange } : {}),
       describe(harnessId) {
         if (harnessId === "pi") return { name: "Pi", icon: "data:image/svg+xml,<svg/>" };
         if (harnessId === "codex") return { name: "Codex" };
@@ -716,6 +705,39 @@ describe("sidebar-thread-tree DOM behavior", () => {
     expect(omittedRow.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   });
 
+  it("checks a plain list's layout once per pass and rechecks after a native change", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const rows = ["first", "second", "third"].map((id) => makeListRow(list, id, id).row);
+    const measure = vi.spyOn(list, "getClientRects");
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+    harness.setRows(rows);
+    expect(measure).toHaveBeenCalledTimes(1);
+    harness.setRows(rows.slice(1));
+    expect(measure).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    SIDEBAR_TREE_SUMMARY_ATTRIBUTE,
+    SIDEBAR_TREE_CHILDREN_ATTRIBUTE,
+    SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
+  ])("removes a leftover %s container even when the row has no tree marks", (attribute) => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const { item, row } = makeListRow(list, "plain", "Plain");
+    const leftover = document.createElement("div");
+    leftover.setAttribute(attribute, "");
+    item.append(leftover);
+
+    harness.setRows([row]);
+    harness.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+
+    expect(leftover.isConnected).toBe(false);
+    expect(row.element.isConnected).toBe(true);
+  });
+
   it("places the toggle before an Agent icon that sits outside the title trigger", () => {
     const harness = createHarness();
     const list = document.createElement("div");
@@ -962,7 +984,9 @@ describe("sidebar-thread-tree DOM behavior", () => {
       shell.append(must(view.trigger.parentElement), view.composer);
       document.body.append(shell);
       for (const element of [view.composer, view.trigger]) {
-        Object.defineProperty(element, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 32)] });
+        Object.defineProperty(element, "getClientRects", {
+          value: () => [new DOMRect(0, 0, 100, 32)],
+        });
       }
       return { shell, ...view };
     };
@@ -1348,7 +1372,84 @@ describe("context handoffs on Desktop", () => {
   /** `claude` continues `codex`, as codexhost reports it in the Thread tree. */
   const HANDOFF = { claude: { sourceThreadId: "codex", createdAtMs: 5 } };
 
-  it("keeps the Thread that received context on its row and the older one right after it, joined by the rail", async () => {
+  /** The line under the newest Thread of a chain, which folds its older Threads. */
+  const foldIn = (scope: Element, chainKey: string) =>
+    must(
+      scope.querySelector<HTMLButtonElement>(
+        `[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}="${chainKey}"]`,
+      ),
+      `the line of the chain that started from ${chainKey}`,
+    );
+
+  /** The Threads codexhost draws in `scope`, in order. */
+  const drawnIn = (scope: Element) =>
+    [...scope.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((row) =>
+      row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+    );
+
+  /**
+   * A chain of handoffs whose Threads Desktop lists in the order given, newest first: each Thread
+   * continues the one after it, so the newest Thread's row shows the group. `open` is the Thread
+   * the main view shows.
+   */
+  async function chain(
+    ids: readonly string[],
+    options: {
+      statuses?: Record<string, ThreadTreeNode["status"]>;
+      unread?: readonly string[];
+      storage?: ExpandedStorage;
+      open?: string;
+      /** Threads below the chain's, by their parent; Desktop lists none of them. */
+      below?: Record<string, { parent: string; status?: ThreadTreeNode["status"]; archived?: boolean }>;
+    } = {},
+  ) {
+    const harness = createHarness({ storage: options.storage ?? null }, { watchUnread: true });
+    const list = sidebar();
+    const rows = ids.map((id) => makeListRow(list, id, `Plan ${id}`, { agentIcon: "codex" }));
+    const composer = document.createElement("div");
+    composer.setAttribute("data-above-composer-conversation-id", options.open ?? "elsewhere");
+    document.body.append(composer);
+    harness.setRows(rows.map(({ row }) => row));
+    const below = Object.entries(options.below ?? {});
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: Object.fromEntries(below.map(([id, { parent }]) => [id, parent])),
+      handoffs: Object.fromEntries(
+        ids.slice(0, -1).map((id, index) => [
+          id,
+          { sourceThreadId: must(ids[index + 1]), createdAtMs: 100 - index },
+        ]),
+      ),
+      nodes: Object.fromEntries([
+        ...ids.map((id) => [id, makeNode(CODEX, options.statuses?.[id] ?? "idle", `Plan ${id}`)]),
+        ...below.map(([id, { status, archived }]) => [
+          id,
+          { ...makeNode(CODEX, status ?? "idle", `Plan ${id}`), archived: archived === true },
+        ]),
+      ]),
+    });
+    harness.pushUnread(
+      Object.fromEntries(ids.map((id) => [id, options.unread?.includes(id) === true])),
+    );
+    await settle();
+    const item = must(rows[0], "the newest Thread's row").item;
+    const chainKey = must(ids.at(-1), "where the chain started");
+    return {
+      harness,
+      item,
+      rows,
+      fold: () => foldIn(item, chainKey),
+      drawn: () => drawnIn(item),
+      /** Desktop's main view shows another Thread. */
+      async open(threadId: string) {
+        composer.setAttribute("data-above-composer-conversation-id", threadId);
+        await settle();
+      },
+    };
+  }
+
+  it("keeps the Thread that received context on its row, and folds the older one under a line below it", async () => {
     document.documentElement.lang = "zh-CN";
     const harness = createHarness();
     const list = sidebar();
@@ -1370,23 +1471,47 @@ describe("context handoffs on Desktop", () => {
     });
     await settle();
 
-    const group = claude.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]");
-    expect(group).not.toBeNull();
-    // Without a tree of its own, the group starts the rail at the native row's icon.
-    expect(group?.hasAttribute("data-handoff-head")).toBe(true);
-    const moved = group?.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="codex"]`);
-    expect(moved?.closest(".cxh-tree-branch")?.getAttribute("data-handoff")).toBe("last");
-    expect(moved?.textContent).toContain("评估第三方支付 SDK");
-    // Same level as Desktop's rows: no indent.
-    expect(
-      moved?.closest<HTMLElement>(".cxh-tree-branch")?.style.getPropertyValue("--cxh-indent"),
-    ).toBe("0px");
+    const group = must(
+      claude.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]"),
+      "handoff group",
+    );
+    // Collapsed at first: the line says how many older Threads it folds, and none is drawn.
+    expect(foldIn(group, "codex").textContent).toBe("1 个已转接会话");
+    expect(foldIn(group, "codex").getAttribute("aria-expanded")).toBe("false");
+    expect(foldIn(group, "codex").getAttribute("aria-label")).toBe(
+      "评估第三方支付 SDK，1 个已转接会话，展开",
+    );
+    expect(drawnIn(group)).toEqual([]);
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(other.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(claude.row.element.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).toBeNull();
 
-    must(moved, "moved row").click();
+    // Expanded, the older Thread follows the line at the newest one's level, set behind it.
+    foldIn(group, "codex").click();
+    expect(foldIn(group, "codex").textContent).toBe("收起已转接会话");
+    expect(foldIn(group, "codex").getAttribute("aria-expanded")).toBe("true");
+    expect(foldIn(group, "codex").getAttribute("aria-label")).toBe(
+      "评估第三方支付 SDK，1 个已转接会话，收起",
+    );
+    expect([...group.children].map((child) => child.className)).toEqual([
+      "cxh-tree-handoff-fold",
+      "cxh-tree-branch",
+    ]);
+    const moved = must(
+      group.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="codex"]`),
+      "older row",
+    );
+    expect(moved.textContent).toContain("评估第三方支付 SDK");
+    const branch = must(moved.closest<HTMLElement>(".cxh-tree-branch"), "older branch");
+    expect(branch.hasAttribute("data-handed-off")).toBe(true);
+    expect(branch.style.getPropertyValue("--cxh-indent")).toBe("0px");
+    moved.click();
     expect(harness.openThread).toHaveBeenCalledWith("codex");
+
+    // And folded again.
+    foldIn(group, "codex").click();
+    expect(drawnIn(group)).toEqual([]);
+    expect(foldIn(group, "codex").getAttribute("aria-expanded")).toBe("false");
   });
 
   it("draws the whole group in place of the older Thread's row when that sorts first", async () => {
@@ -1408,21 +1533,26 @@ describe("context handoffs on Desktop", () => {
     await settle();
 
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
-    const drawn = codex.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`);
-    expect(drawn?.hasAttribute("data-handoff")).toBe(true);
-    const places = [
-      ...(drawn?.querySelectorAll<HTMLElement>(":scope > .cxh-tree-branch") ?? []),
-    ].map((branch) => [
-      branch
-        .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
-        ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
-      branch.getAttribute("data-handoff"),
-    ]);
-    expect(places).toEqual([
-      ["claude", "first"],
-      ["codex", "last"],
-    ]);
     expect(claude.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    const drawn = must(
+      codex.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`),
+      "drawn group",
+    );
+    const members = () =>
+      [...drawn.querySelectorAll<HTMLElement>(":scope > .cxh-tree-branch")].map((branch) => [
+        branch
+          .querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
+          ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+        branch.hasAttribute("data-handed-off"),
+        [...branch.children].map((child) => child.classList[0]),
+      ]);
+    // The newest Thread first, the line under its row; the older Thread folded.
+    expect(members()).toEqual([["claude", false, ["cxh-tree-row", "cxh-tree-handoff-fold"]]]);
+    foldIn(drawn, "codex").click();
+    expect(members()).toEqual([
+      ["claude", false, ["cxh-tree-row", "cxh-tree-handoff-fold"]],
+      ["codex", true, ["cxh-tree-row"]],
+    ]);
   });
 
   it("follows a delegation tree of the first Thread and draws a Thread Desktop does not list from the Thread tree", async () => {
@@ -1444,15 +1574,20 @@ describe("context handoffs on Desktop", () => {
     });
     await settle();
 
-    // The first Thread's own tree comes first and starts the rail; the older Thread follows.
-    const summary = claude.item.querySelector<HTMLElement>(
-      `[${SIDEBAR_TREE_SUMMARY_ATTRIBUTE}="claude"]`,
+    // The first Thread's own summary comes first, then the line that folds the older Thread.
+    const summary = must(
+      claude.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_SUMMARY_ATTRIBUTE}="claude"]`),
+      "summary line",
     );
-    expect(summary?.hasAttribute("data-handoff-head")).toBe(true);
-    const group = claude.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]");
-    expect(group?.hasAttribute("data-handoff-head")).toBe(false);
-    expect(summary?.nextElementSibling).toBe(group);
-    const drawn = group?.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="codex"]`);
+    const group = must(
+      claude.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]"),
+      "handoff group",
+    );
+    expect(summary.nextElementSibling).toBe(group);
+    expect(group.firstElementChild?.className).toBe("cxh-tree-handoff-fold");
+    expect(foldIn(group, "codex").textContent).toBe("1 handed-off session · 1 running");
+    foldIn(group, "codex").click();
+    const drawn = group.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="codex"]`);
     expect(drawn?.textContent).toContain("Old plan");
     expect(drawn?.querySelector('.cxh-tree-status[data-status="running"]')).not.toBeNull();
     // A Thread without a Desktop row opens Desktop's own menu from its "…" button.
@@ -1461,6 +1596,7 @@ describe("context handoffs on Desktop", () => {
 
     harness.dispose();
     expect(claude.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
+    expect(document.querySelector(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)).toBeNull();
   });
 
   it("follows the trees codexhost pushes: none before 0.29.0, a new handoff, then an archived Thread", async () => {
@@ -1514,70 +1650,54 @@ describe("context handoffs on Desktop", () => {
       .filter(({ selector, body }) => pick(selector, body));
   }
 
-  /** The rule that sets an earlier Thread's title back. */
-  function earlierTitleSelector(): string {
-    const rules = cssRules(
+  /**
+   * The rules that set an older Thread back: its title in the tertiary text color, and its agent
+   * icon at 0.45 opacity.
+   */
+  function handedOffSelectors(): { title: string; icon: string } {
+    const title = cssRules(
       (selector, body) =>
-        selector.includes("[data-handoff=") && body.includes("--color-text-secondary"),
+        selector.includes("[data-handed-off]") && /color:\s*var\(--color-text-tertiary/u.test(body),
     );
-    expect(rules).toHaveLength(1);
-    return must(rules[0], "earlier title rule").selector;
+    const icon = cssRules(
+      (selector, body) => selector.includes("[data-handed-off]") && /opacity:\s*0\.45/u.test(body),
+    );
+    expect(title).toHaveLength(1);
+    expect(icon).toHaveLength(1);
+    return {
+      title: must(title[0], "older title rule").selector,
+      icon: must(icon[0], "older icon rule").selector,
+    };
   }
 
-  it("sets the earlier Threads of a group behind the newest one, unless one needs the user or is open", async () => {
-    const harness = createHarness({}, { watchUnread: true });
-    const list = sidebar();
+  it("sets the older Threads of a group behind the newest one, unless one needs the user, is unread or open", async () => {
     const ids = ["newest", "idle", "unknown", "run", "wait", "unread", "open"] as const;
-    const rows = ids.map((id) => makeListRow(list, id, `Plan ${id}`, { agentIcon: "codex" }));
-    const composer = document.createElement("div");
-    composer.setAttribute("data-above-composer-conversation-id", "open");
-    document.body.append(composer);
-    harness.setRows(rows.map(({ row }) => row));
-    harness.setTree({
-      revision: 1,
-      truncated: false,
-      parents: {},
-      // Each Thread continues the one after it, so the chain reads in this order.
-      handoffs: Object.fromEntries(
-        ids.slice(0, -1).map((id, index) => [
-          id,
-          { sourceThreadId: must(ids[index + 1]), createdAtMs: 100 - index },
-        ]),
-      ),
-      nodes: {
-        newest: makeNode(CODEX, "idle", "Plan newest"),
-        idle: makeNode(CODEX, "idle", "Plan idle"),
-        unknown: makeNode(CODEX, "unknown", "Plan unknown"),
-        run: makeNode(CODEX, "running", "Plan run"),
-        wait: makeNode(CODEX, "waiting", "Plan wait"),
-        unread: makeNode(CODEX, "idle", "Plan unread"),
-        open: makeNode(CODEX, "idle", "Plan open"),
-      },
+    const tree = await chain(ids, {
+      statuses: { unknown: "unknown", run: "running", wait: "waiting" },
+      unread: ["unread"],
+      open: "open",
     });
-    harness.pushUnread({ unread: true });
-    await settle();
-
-    const item = must(rows[0], "newest row").item;
-    // The 5 middle Threads fold by default; expand them so every earlier row can be inspected.
-    must(
-      item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "handoff fold pill",
-    ).click();
+    // The open Thread is an older one, so its chain shows expanded.
+    expect(tree.fold().getAttribute("aria-expanded")).toBe("true");
     const rowOf = (id: string) =>
-      must(item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${id}"]`), id);
+      must(tree.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${id}"]`), id);
     const titleOf = (id: string) => must(rowOf(id).querySelector(".cxh-tree-title"), `${id} title`);
-    const earlier = earlierTitleSelector();
-    expect(ids.slice(1).filter((id) => titleOf(id).matches(earlier))).toEqual(["idle", "unknown"]);
+    const iconOf = (id: string) =>
+      must(rowOf(id).querySelector(".cxh-tree-identity > :not(.cxh-tree-chevron)"), `${id} icon`);
+    const { title, icon } = handedOffSelectors();
+    expect(ids.slice(1).filter((id) => titleOf(id).matches(title))).toEqual(["idle", "unknown"]);
+    expect(ids.slice(1).filter((id) => iconOf(id).matches(icon))).toEqual(["idle", "unknown"]);
     // The newest Thread keeps its own Desktop row, which the extension leaves as it is.
-    expect(must(rows[0]).row.element.querySelector(".cxh-tree-title")).toBeNull();
+    expect(must(tree.rows[0]).row.element.querySelector(".cxh-tree-title")).toBeNull();
 
-    // Keyboard focus on an earlier Thread's row brings its title back.
+    // Keyboard focus on an older Thread's row brings it forward.
     rowOf("idle").focus();
-    expect(titleOf("idle").matches(earlier)).toBe(false);
-    expect(titleOf("unknown").matches(earlier)).toBe(true);
+    expect(titleOf("idle").matches(title)).toBe(false);
+    expect(iconOf("idle").matches(icon)).toBe(false);
+    expect(titleOf("unknown").matches(title)).toBe(true);
   });
 
-  it("sets the earlier Thread back in a group drawn in place of its row", async () => {
+  it("sets the older Thread back in a group drawn in place of its row", async () => {
     const harness = createHarness();
     const list = sidebar();
     const codex = makeListRow(list, "codex", "Plan the run", { agentIcon: "codex" });
@@ -1594,225 +1714,66 @@ describe("context handoffs on Desktop", () => {
       },
     });
     await settle();
+    foldIn(codex.item, "codex").click();
 
-    const earlier = earlierTitleSelector();
+    const { title } = handedOffSelectors();
     const titleOf = (id: string) =>
       must(
         codex.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${id}"] > .cxh-tree-title`),
         `${id} title`,
       );
-    expect(titleOf("claude").matches(earlier)).toBe(false);
-    expect(titleOf("codex").matches(earlier)).toBe(true);
+    expect(titleOf("claude").matches(title)).toBe(false);
+    expect(titleOf("codex").matches(title)).toBe(true);
   });
 
-  it("ends the rail at the newest Thread's icon with an arrowhead that fits in the rail's box", () => {
-    const [top, ...others] = cssRules(
-      (selector, body) =>
-        selector.includes('.cxh-tree-branch[data-handoff="first"]::after') && body.includes("mask"),
+  it("draws no line, arrowhead or mark beside a handoff group", async () => {
+    const css = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../src/desktop.css"),
+      "utf8",
     );
-    expect(others).toHaveLength(0);
-    const body = must(top, "rail top rule").body;
-    // The elbow into the newest Thread's icon, then the arrowhead at its end, inside the box.
-    const width = Number(must(/viewBox="0 0 ([\d.]+) /u.exec(body)?.[1], "viewBox width"));
-    const height = must(/viewBox="0 0 [\d.]+ ([\d.]+)"/u.exec(body)?.[1], "viewBox height");
-    const head = must(/<path d="([^"]+)" fill="black"/u.exec(body)?.[1], "arrowhead path");
-    for (const [x, y] of head.match(/[\d.]+ [\d.]+/gu)?.map((pair) => pair.split(" ").map(Number)) ??
-      []) {
-      expect(x).toBeGreaterThanOrEqual(0);
-      expect(x).toBeLessThanOrEqual(width);
-      expect(y).toBeGreaterThanOrEqual(0);
-      expect(y).toBeLessThanOrEqual(Number(height));
-    }
-    // The line below the elbow starts where the elbow's box ends.
-    expect(body).toContain(`transparent ${height}px`);
-    expect(body).toContain(`/ 100% ${height}px`);
-  });
+    for (const gone of [
+      "data-handoff=",
+      "data-handoff-head",
+      "--cxh-rail",
+      "cxh-handoff-pill",
+      "cxh-handoff-dot",
+      // The rail's arrowhead.
+      'viewBox="0 0 11 10"',
+    ])
+      expect(css, gone).not.toContain(gone);
 
-  /** A selector list split at its top-level commas, each part without its pseudo-element. */
-  function selectorParts(selector: string): string[] {
-    const parts: string[] = [];
-    let depth = 0;
-    let start = 0;
-    for (const [index, char] of [...selector].entries()) {
-      if (char === "(") depth += 1;
-      else if (char === ")") depth -= 1;
-      else if (char === "," && depth === 0) {
-        parts.push(selector.slice(start, index));
-        start = index + 1;
-      }
-    }
-    parts.push(selector.slice(start));
-    return parts.map((part) => part.trim().replace(/::after$/u, ""));
-  }
-
-  it("points an arrowhead at every Thread that received context, and at none where the chain started", async () => {
-    // Rules that draw a filled arrowhead on the rail, and the elements they draw it for. The
-    // arrowhead takes the rail's arrow color, a text color a shade darker than the line.
-    const [rail] = cssRules((_, body) => body.includes("--cxh-rail-arrow:"));
-    expect(must(rail, "rail rule").body).toMatch(/--cxh-rail-arrow:\s*var\(--color-text-tertiary/u);
-    const arrows = cssRules(
-      (selector, body) =>
-        selector.includes("::after") &&
-        body.includes("data:image/svg+xml") &&
-        /fill="black"/u.test(body),
-    ).flatMap(({ selector, body }) => {
-      expect(body).toContain("var(--cxh-rail-arrow)");
-      return selectorParts(selector);
-    });
-    const pointedAt = (element: Element) => arrows.some((part) => element.matches(part));
-    const nodes = {
-      newest: makeNode(CLAUDE, "idle", "Plan"),
-      middle: makeNode(CODEX, "idle", "Plan"),
-      oldest: makeNode(PI, "idle", "Plan"),
-    };
-    const handoffs = {
-      newest: { sourceThreadId: "middle", createdAtMs: 20 },
-      middle: { sourceThreadId: "oldest", createdAtMs: 10 },
-    };
-    const branchOf = (scope: Element, id: string) =>
-      must(
-        scope
-          .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${id}"]`)
-          ?.closest(".cxh-tree-branch"),
-        `${id} branch`,
+    // Expanded, on the newest Thread's own row and drawn in place of the oldest one's.
+    for (const order of [
+      ["newest", "middle", "oldest"],
+      ["oldest", "middle", "newest"],
+    ]) {
+      const harness = createHarness();
+      const list = sidebar();
+      const rows = order.map((id) => makeListRow(list, id, `Plan ${id}`));
+      harness.setRows(rows.map(({ row }) => row));
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: {},
+        handoffs: {
+          newest: { sourceThreadId: "middle", createdAtMs: 20 },
+          middle: { sourceThreadId: "oldest", createdAtMs: 10 },
+        },
+        nodes: {
+          newest: makeNode(CLAUDE, "idle", "Plan newest"),
+          middle: makeNode(CODEX, "idle", "Plan middle"),
+          oldest: makeNode(PI, "idle", "Plan oldest"),
+        },
+      });
+      await settle();
+      foldIn(list, "oldest").click();
+      expect(drawnIn(list), order.join()).toEqual(
+        order[0] === "newest" ? ["middle", "oldest"] : ["newest", "middle", "oldest"],
       );
-
-    // The newest Thread keeps its own row; the rail's head draws its arrowhead.
-    const native = createHarness();
-    const nativeList = sidebar();
-    const rows = (["newest", "middle", "oldest"] as const).map((id) =>
-      makeListRow(nativeList, id, "Plan"),
-    );
-    native.setRows(rows.map(({ row }) => row));
-    native.setTree({ revision: 1, truncated: false, parents: {}, handoffs, nodes });
-    await settle();
-    const item = must(rows[0], "newest row").item;
-    const head = must(item.querySelector("[data-handoff-head]"), "rail head");
-    expect([head, branchOf(item, "middle"), branchOf(item, "oldest")].map(pointedAt)).toEqual([
-      true,
-      true,
-      false,
-    ]);
-    native.dispose();
-
-    // The whole group drawn in place of the oldest Thread's row.
-    const drawn = createHarness();
-    const drawnList = sidebar();
-    const oldest = makeListRow(drawnList, "oldest", "Plan");
-    const later = (["middle", "newest"] as const).map((id) => makeListRow(drawnList, id, "Plan"));
-    drawn.setRows([oldest.row, ...later.map(({ row }) => row)]);
-    drawn.setTree({ revision: 1, truncated: false, parents: {}, handoffs, nodes });
-    await settle();
-    expect(
-      ["newest", "middle", "oldest"].map((id) => pointedAt(branchOf(oldest.item, id))),
-    ).toEqual([true, true, false]);
-  });
-
-  /** The layers of a `mask` value, each as its image and the rest of its position and size. */
-  function maskLayers(body: string): { image: string; place: string[] }[] {
-    const value = must(/mask:([\s\S]*?);\s*$/u.exec(body.trim())?.[1], "mask").trim();
-    const split = (text: string, separator: RegExp) => {
-      const parts: string[] = [];
-      let depth = 0;
-      let quoted = false;
-      let start = 0;
-      for (const [index, char] of [...text].entries()) {
-        if (char === "'") quoted = !quoted;
-        else if (!quoted && char === "(") depth += 1;
-        else if (!quoted && char === ")") depth -= 1;
-        else if (!quoted && depth === 0 && separator.test(char)) {
-          parts.push(text.slice(start, index));
-          start = index + 1;
-        }
-      }
-      parts.push(text.slice(start));
-      return parts.map((part) => part.trim()).filter(Boolean);
-    };
-    return split(value, /,/u).map((layer) => {
-      const [image = "", ...place] = split(layer, /\s/u);
-      return { image, place };
-    });
-  }
-
-  /** A CSS length of the rail's masks, for a 30px row whose icon sits in its middle. */
-  function length(text: string, box = 31): number {
-    const tokens = text
-      .replaceAll("calc(", "(")
-      .replaceAll("var(--cxh-icon-cy)", "15")
-      .replaceAll("100%", String(box))
-      .replaceAll("px", "")
-      .match(/\d*\.?\d+|[()+-]/gu);
-    let at = 0;
-    const term = (): number => {
-      const token = tokens?.[at++];
-      if (token === "(") {
-        const value = sum();
-        at += 1;
-        return value;
-      }
-      return Number(token);
-    };
-    const sum = (): number => {
-      let value = term();
-      while (tokens?.[at] === "+" || tokens?.[at] === "-")
-        value = tokens[at++] === "+" ? value + term() : value - term();
-      return value;
-    };
-    return sum();
-  }
-
-  it("draws every handoff as a segment of its own, broken at each Thread in the middle", () => {
-    const [middle] = cssRules((selector) => selector === '.cxh-tree-branch[data-handoff="middle"]::after');
-    const layers = maskLayers(must(middle, "middle rail rule").body);
-    // [x, y, "/", width, height]: the vertical extent each layer covers in a 30px row.
-    const extent = ({ place }: { place: string[] }) => {
-      const top = length(must(place[1], "y"));
-      return [top, top + length(must(place[4], "height"))] as const;
-    };
-    const lines = layers.filter(({ image }) => image === "linear-gradient(black, black)");
-    const elbows = layers.filter(({ image }) => image.startsWith("url("));
-    // No line runs past the middle Thread's icon, whose middle is 15px down the row.
-    expect(lines.length).toBeGreaterThan(0);
-    for (const line of lines) {
-      const [top, bottom] = extent(line);
-      expect(bottom <= 12 || top >= 18, `line from ${top} to ${bottom}`).toBe(true);
-    }
-    // The segment from below ends with the arrowhead under the icon's middle; the segment above
-    // starts over it, and the two do not touch.
-    const ending = must(elbows.find(({ image }) => image.includes('fill="black"')), "arrow end");
-    const starting = must(
-      elbows.find(({ image }) => !image.includes('fill="black"')),
-      "plain start",
-    );
-    expect(extent(starting)[1]).toBeLessThan(extent(ending)[0]);
-    expect(extent(starting)[1]).toBeLessThan(15);
-    expect(extent(ending)[0]).toBeGreaterThan(14);
-  });
-
-  it("turns every segment level into the icon it points at", () => {
-    const heads = cssRules(
-      (selector, body) => selector.includes("[data-handoff") && /fill="black"/u.test(body),
-    ).flatMap(({ body }) => maskLayers(body).filter(({ image }) => image.includes('fill="black"')));
-    expect(heads.length).toBeGreaterThan(0);
-    for (const { image } of heads) {
-      // The line levels off before the arrowhead.
-      const line = must(/<path d="([^"]+)" fill="none"/u.exec(image)?.[1], "line path");
-      expect(line).toMatch(/H[\d.]+$/u);
-      // The arrowhead points right, its tip level with the middle of its upright base.
-      const head = must(/<path d="([^"]+)" fill="black"/u.exec(image)?.[1], "head");
-      const points: [number, number][] = [];
-      for (const [, command, numbers = ""] of head.matchAll(/([MLV])([\d.\s]+)/gu)) {
-        const [first = NaN, second = NaN] = numbers.trim().split(/\s+/u).map(Number);
-        // V keeps the previous point's x.
-        points.push(command === "V" ? [must(points.at(-1), "point")[0], first] : [first, second]);
-      }
-      const [tip, ...base] = points;
-      const [tipX, tipY] = must(tip, "tip");
-      expect(base.length).toBe(2);
-      expect(base.every(([x]) => x === base[0]?.[0])).toBe(true);
-      expect(tipX).toBeGreaterThan(must(base[0], "base")[0]);
-      const ys = base.map(([, y]) => y);
-      expect(tipY).toBeCloseTo((Math.min(...ys) + Math.max(...ys)) / 2, 5);
+      expect(list.querySelector("[data-handoff], [data-handoff-head]"), order.join()).toBeNull();
+      expect(list.querySelector('[style*="--cxh-rail"]'), order.join()).toBeNull();
+      harness.dispose();
+      document.body.replaceChildren();
     }
   });
 
@@ -1839,13 +1800,17 @@ describe("context handoffs on Desktop", () => {
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
     await settle();
 
-    const group = successor.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]");
-    expect(group).not.toBeNull();
-    const drawnOrigin = group?.querySelector<HTMLElement>(
+    const group = must(
+      successor.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]"),
+      "handoff group",
+    );
+    expect(foldIn(group, "ext-origin").textContent).toBe("1 个已转接会话");
+    expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    foldIn(group, "ext-origin").click();
+    const drawnOrigin = group.querySelector<HTMLElement>(
       `[${SIDEBAR_TREE_NODE_ATTRIBUTE}="ext-origin"]`,
     );
     expect(drawnOrigin?.textContent).toContain("原始会话");
-    expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Invalid snapshots are ignored without disturbing the active external link.
     document.dispatchEvent(
@@ -1900,8 +1865,10 @@ describe("context handoffs on Desktop", () => {
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: beta }));
     await settle();
 
-    expect(a2.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="a1"]`)).not.toBeNull();
-    expect(b2.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="b1"]`)).not.toBeNull();
+    const foldOf = (item: Element, chainKey: string) =>
+      item.querySelector(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}="${chainKey}"]`);
+    expect(foldOf(a2.item, "a1")).not.toBeNull();
+    expect(foldOf(b2.item, "b1")).not.toBeNull();
 
     // Clearing alpha-plugin removes only alpha's link; beta's link stays drawn.
     document.dispatchEvent(
@@ -1910,7 +1877,7 @@ describe("context handoffs on Desktop", () => {
     await settle();
     expect(a2.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
     expect(a1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
-    expect(b2.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="b1"]`)).not.toBeNull();
+    expect(foldOf(b2.item, "b1")).not.toBeNull();
     expect(b1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
   });
 
@@ -1946,6 +1913,7 @@ describe("context handoffs on Desktop", () => {
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
     await settle();
 
+    foldIn(successor.item, "host-origin").click();
     const drawn = successor.item.querySelector<HTMLElement>(
       `[${SIDEBAR_TREE_NODE_ATTRIBUTE}="host-origin"]`,
     );
@@ -1956,271 +1924,176 @@ describe("context handoffs on Desktop", () => {
     // Unanchored external link without any visible native row renders nowhere.
     expect(document.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="ghost-next"]`)).toBeNull();
     expect(document.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="ghost-origin"]`)).toBeNull();
+    expect(document.querySelector(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}="ghost-origin"]`)).toBeNull();
   });
 
-  it("folds middle handoffs only past 2, caps dots at 8 with overflow, supports click/keyboard toggle, auto-expands open middle, and respects reduced motion", async () => {
+  it("says how many older Threads the line folds, and which of them run, wait or are unread", async () => {
+    const ids = ["top", "m1", "m2", "m3", "m4", "origin"];
+    const states = {
+      statuses: { m1: "running", m2: "waiting", origin: "running" } as const,
+      unread: ["m3"],
+    };
+    const parts = (fold: HTMLElement) =>
+      [...fold.querySelectorAll<HTMLElement>("[data-activity]")].map((part) => [
+        part.dataset.activity,
+        part.textContent,
+      ]);
+
     document.documentElement.lang = "zh-CN";
-    const makeChainTree = (
-      ids: readonly string[],
-      statuses: Partial<Record<string, "running" | "waiting" | "idle" | "unknown">> = {},
-      harnesses: Partial<Record<string, typeof CODEX>> = {},
-    ) => ({
-      revision: 1,
-      truncated: false,
-      parents: {},
-      handoffs: Object.fromEntries(
-        ids.slice(0, -1).map((id, index) => [
-          id,
-          { sourceThreadId: must(ids[index + 1]), createdAtMs: 1000 - index },
-        ]),
-      ),
-      nodes: Object.fromEntries(
-        ids.map((id) => [
-          id,
-          makeNode(harnesses[id] ?? CODEX, statuses[id] ?? "idle", `Title ${id}`),
-        ]),
-      ),
-    });
-
-    // 2 middle Threads (4 total): shown in full, no fold pill.
-    const fourIds = ["t4", "t3", "t2", "t1"] as const;
-    const h4 = createHarness();
-    const list4 = sidebar();
-    const rows4 = fourIds.map((id) => makeListRow(list4, id, `Title ${id}`, { agentIcon: "codex" }));
-    h4.setRows(rows4.map(({ row }) => row));
-    h4.setTree(makeChainTree(fourIds));
-    await settle();
-    expect(rows4[0]?.item.querySelector(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)).toBeNull();
-    expect(rows4[0]?.item.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)).toHaveLength(3);
-    h4.dispose();
-    document.body.replaceChildren();
-
-    // 3 middle Threads (5 total): folded into a pill by default with running & waiting dots.
-    const fiveIds = ["top", "m1", "m2", "m3", "origin"] as const;
-    const h5 = createHarness();
-    const list5 = sidebar();
-    const rows5 = fiveIds.map((id) =>
-      makeListRow(list5, id, `Title ${id}`, { agentIcon: id === "m2" ? "pi" : "codex" }),
-    );
-    h5.setRows(rows5.map(({ row }) => row));
-    h5.setTree(
-      makeChainTree(
-        fiveIds,
-        { m1: "running", m2: "waiting", m3: "idle" },
-        { m2: PI },
-      ),
-    );
-    await settle();
-
-    const item5 = must(rows5[0], "top row").item;
-    const pill5 = must(
-      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "fold pill",
-    );
-    const foldWrap5 = must(pill5.closest<HTMLElement>(".cxh-tree-handoff-fold"), "fold wrapper");
-    expect(foldWrap5.getAttribute("data-expanded")).toBe("false");
-    expect(pill5.getAttribute("aria-expanded")).toBe("false");
-    expect(pill5.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 个会话");
-    expect(pill5.title).toBe("Title m1 · Codex\nTitle m2 · Pi\nTitle m3 · Codex");
-    const dots5 = [...pill5.querySelectorAll<HTMLElement>(".cxh-handoff-dot")];
-    expect(dots5.map((dot) => dot.getAttribute("data-dot-state"))).toEqual([
-      "running",
-      "waiting",
-      "idle",
+    const zh = await chain(ids, states);
+    // How many first, then the running, the waiting and the unread ones, as a group chat's line.
+    expect(zh.fold().textContent).toBe("5 个已转接会话 · 2 运行中 · 1 待处理 · 1 未读");
+    expect(parts(zh.fold())).toEqual([
+      ["running", "2 运行中"],
+      ["pending", "1 待处理"],
+      ["unread", "1 未读"],
     ]);
-    expect(pill5.querySelector(".cxh-handoff-dots-more")).toBeNull();
-    // Only origin is rendered inside the handoff group while collapsed (top is the native row).
-    expect(
-      [...item5.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
-        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
-      ),
-    ).toEqual(["origin"]);
-
-    // Click expands all middle Threads and shows "收起" with aria-expanded="true".
-    pill5.click();
-    const collapseBtn = must(
-      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "collapse button",
+    expect(zh.fold().getAttribute("aria-label")).toBe(
+      "Plan top，5 个已转接会话 · 2 运行中 · 1 待处理 · 1 未读，展开",
     );
-    expect(collapseBtn.closest(".cxh-tree-handoff-fold")?.getAttribute("data-expanded")).toBe(
-      "true",
-    );
-    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(collapseBtn.title).toBe("收起 3 个会话");
-    expect(collapseBtn.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("收起");
-    expect(
-      [...item5.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
-        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
-      ),
-    ).toEqual(["m1", "m2", "m3", "origin"]);
-
-    // Keyboard Enter collapses back and preserves focus; Space expands again.
-    collapseBtn.focus();
-    collapseBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    const refolded = must(
-      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "refolded pill",
-    );
-    expect(refolded.getAttribute("aria-expanded")).toBe("false");
-    expect(document.activeElement).toBe(refolded);
-    refolded.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
-    const reexpanded = must(
-      item5.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "reexpanded button",
-    );
-    expect(reexpanded.getAttribute("aria-expanded")).toBe("true");
-    expect(document.activeElement).toBe(reexpanded);
-    // Collapse again, then open a middle Thread -> auto-expands.
-    reexpanded.click();
-    expect(
-      item5
-        .querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)
-        ?.getAttribute("aria-expanded"),
-    ).toBe("false");
-    const composer = document.createElement("div");
-    composer.setAttribute("data-above-composer-conversation-id", "m2");
-    document.body.append(composer);
-    await settle();
-    expect(
-      item5
-        .querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`)
-        ?.getAttribute("aria-expanded"),
-    ).toBe("true");
-    expect(item5.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="m2"]`)).not.toBeNull();
-    h5.dispose();
+    zh.fold().click();
+    expect(zh.fold().textContent).toBe("收起已转接会话");
+    expect(zh.fold().getAttribute("aria-label")).toBe("Plan top，5 个已转接会话，收起");
+    for (const stop of cleanups.splice(0)) stop();
     document.body.replaceChildren();
 
-    // More than 8 middle Threads (10 middle, 12 total) in English: 8 dots + "+2" overflow + "+10 Threads".
     document.documentElement.lang = "en";
-    const twelveIds = Array.from({ length: 12 }, (_, index) => `n${String(index)}`);
-    const h12 = createHarness();
-    const list12 = sidebar();
-    const rows12 = twelveIds.map((id) =>
-      makeListRow(list12, id, `Title ${id}`, { agentIcon: "codex" }),
+    const en = await chain(ids, states);
+    expect(en.fold().textContent).toBe("5 handed-off sessions · 2 running · 1 waiting · 1 unread");
+    expect(en.fold().getAttribute("aria-label")).toBe(
+      "Plan top, 5 handed-off sessions · 2 running · 1 waiting · 1 unread, expand",
     );
-    h12.setRows(rows12.map(({ row }) => row));
-    h12.setTree(makeChainTree(twelveIds, { n10: "running" }));
-    await settle();
-    const pill12 = must(
-      rows12[0]?.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "10-middle pill",
-    );
-    expect(pill12.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+10 Threads");
-    expect(pill12.querySelectorAll(".cxh-handoff-dot")).toHaveLength(8);
-    expect(pill12.querySelector('.cxh-handoff-dot[data-dot-state="running"]')).not.toBeNull();
-    expect(pill12.querySelector(".cxh-handoff-dots-more")?.textContent).toBe("+2");
-    h12.dispose();
-
-    // Styles: running dot uses Desktop's existing running status color + breathing animation;
-    // waiting dot uses warning amber; reduced motion stops animation; collapsed pill draws a
-    // middle handoff arrow + break while expanded "Collapse" draws only a plain vertical line.
-    const [runningDot] = cssRules(
-      (selector) => selector === '.cxh-handoff-dot[data-dot-state="running"]',
-    );
-    const [waitingDot] = cssRules(
-      (selector) => selector === '.cxh-handoff-dot[data-dot-state="waiting"]',
-    );
-    const [collapsedRail] = cssRules(
-      (selector) => selector === '.cxh-tree-handoff-fold[data-expanded="false"]::after',
-    );
-    const [expandedRail] = cssRules(
-      (selector) => selector === '.cxh-tree-handoff-fold[data-expanded="true"]::after',
-    );
-    expect(must(runningDot, "running dot rule").body).toContain(
-      "color-mix(in srgb, var(--color-text-accent, #0285ff), var(--color-text-success, #00a240))",
-    );
-    expect(runningDot?.body).not.toContain("--cxh-path-color");
-    expect(runningDot?.body).toContain("animation: cxh-handoff-dot-breathe");
-    expect(must(waitingDot, "waiting dot rule").body).toContain("var(--color-text-warning");
-    expect(must(collapsedRail, "collapsed pill rail").body).toContain("var(--cxh-rail-arrow)");
-    expect(collapsedRail?.body).toContain('fill="black"');
-    expect(must(expandedRail, "expanded fold rail").body).toMatch(
-      /linear-gradient\(var\(--cxh-rail-line\), var\(--cxh-rail-line\)\)\s+0 0 \/ 1px 100% no-repeat;/u,
-    );
-    expect(expandedRail?.body).not.toContain("50%");
-    const rawDesktopCss = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../src/desktop.css"),
-      "utf8",
-    );
-    expect(rawDesktopCss).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.cxh-handoff-dot\[data-dot-state="running"\][\s\S]*?animation:\s*none;/u,
-    );
-  });
-
-  it("folds long external handoff chains in virtual mode too and keeps fold expansion in memory only", async () => {
-    document.documentElement.lang = "zh-CN";
-    const storageMap = new Map<string, string>();
-    const storage: ExpandedStorage = {
-      getItem: (key) => storageMap.get(key) ?? null,
-      setItem: (key, value) => storageMap.set(key, value),
-    };
-    const ids = ["step4", "step3", "step2", "step1", "origin"] as const;
-    const externalSnapshot: ThreadLinksV1 = {
-      ...createEmptyThreadLinks("example-plugin"),
-      links: [
-        { target: "step4", source: "step3", createdAtMs: 400 },
-        { target: "step3", source: "step2", createdAtMs: 300 },
-        { target: "step2", source: "step1", createdAtMs: 200 },
-        { target: "step1", source: "origin", createdAtMs: 100 },
-      ],
-      endpoints: {
-        step4: { harnessId: "claude-code", title: "步骤 4", status: "idle" },
-        step3: { harnessId: "codex", title: "步骤 3", status: "running" },
-        step2: { harnessId: "pi", title: "步骤 2", status: "waiting" },
-        step1: { harnessId: "codex", title: "步骤 1", status: "idle" },
-        origin: { harnessId: "codex", title: "起点", status: "idle" },
-      },
-    };
-
-    // Origin sorts first -> virtual mode draws [step4 (first), pill (+3), origin (last)].
-    const h1 = createHarness({ storage });
-    const list1 = sidebar();
-    const rows1 = [...ids].reverse().map((id) => makeListRow(list1, id, id, { agentIcon: "codex" }));
-    h1.setRows(rows1.map(({ row }) => row));
-    h1.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
-    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: externalSnapshot }));
-    await settle();
-
-    const anchor1 = must(rows1[0], "origin anchor").item;
-    const virtual1 = must(anchor1.querySelector(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`), "virtual");
-    expect(
-      [...virtual1.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
-        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
-      ),
-    ).toEqual(["step4", "origin"]);
-    const pill1 = must(
-      virtual1.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "virtual pill",
-    );
-    expect(pill1.querySelector(".cxh-handoff-pill-label")?.textContent).toBe("+3 个会话");
-    pill1.click();
-    expect(
-      [...virtual1.querySelectorAll(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)].map((el) =>
-        el.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
-      ),
-    ).toEqual(["step4", "step3", "step2", "step1", "origin"]);
-    // Fold state is in-memory only: nothing written to persistent storage.
-    expect(storageMap.size).toBe(0);
-    h1.dispose();
+    en.fold().click();
+    expect(en.fold().textContent).toBe("Collapse handed-off sessions");
+    expect(en.fold().getAttribute("aria-label")).toBe("Plan top, 5 handed-off sessions, collapse");
+    for (const stop of cleanups.splice(0)) stop();
     document.body.replaceChildren();
 
-    // Reactivating starts collapsed again.
-    const h2 = createHarness({ storage });
-    const list2 = sidebar();
-    const rows2 = [...ids].reverse().map((id) => makeListRow(list2, id, id, { agentIcon: "codex" }));
-    h2.setRows(rows2.map(({ row }) => row));
-    h2.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
-    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: externalSnapshot }));
-    await settle();
-    const pill2 = must(
-      rows2[0]?.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`),
-      "fresh pill",
-    );
-    expect(pill2.getAttribute("aria-expanded")).toBe("false");
-    h2.dispose();
+    // One older Thread, quiet.
+    const one = await chain(["next", "first"]);
+    expect(one.fold().textContent).toBe("1 handed-off session");
+    expect(parts(one.fold())).toEqual([]);
   });
 
-  it("updates folded pill dots when endpoint statuses change between running, idle, and waiting", async () => {
+  it("adds what waits or runs below the folded Threads, in either language", async () => {
+    // b handed to c, a to b: a's grandchild waits, b's child runs and its archived child waits.
+    const below = {
+      a1: { parent: "a" },
+      a1x: { parent: "a1", status: "waiting" },
+      b1: { parent: "b", status: "running" },
+      b2: { parent: "b", status: "waiting", archived: true },
+    } as const;
+    const lead = (fold: HTMLElement) =>
+      [...fold.childNodes].map((node) =>
+        node instanceof HTMLElement ? [node.dataset.activity ?? "", node.textContent] : ["", node.textContent],
+      );
+
+    document.documentElement.lang = "zh-CN";
+    const zh = await chain(["c", "b", "a"], { below });
+    expect(zh.fold().textContent).toBe("2 个已转接会话 · 子会话 1 待处理 · 1 运行中");
+    // Only the counts take the colors of the summary line's; the word before them does not.
+    expect(lead(zh.fold())).toEqual([
+      ["", "2 个已转接会话"],
+      ["", " · "],
+      ["", "子会话 "],
+      ["pending", "1 待处理"],
+      ["", " · "],
+      ["running", "1 运行中"],
+    ]);
+    expect(zh.fold().getAttribute("aria-label")).toBe(
+      "Plan c，2 个已转接会话 · 子会话 1 待处理 · 1 运行中，展开",
+    );
+    // Expanded, the line says no more than before; each older Thread keeps its own summary.
+    zh.fold().click();
+    expect(zh.fold().textContent).toBe("收起已转接会话");
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    document.documentElement.lang = "en";
+    const en = await chain(["c", "b", "a"], { below });
+    expect(en.fold().textContent).toBe("2 handed-off sessions · children: 1 waiting · 1 running");
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    // Nothing below waits or runs: the line is as before.
+    const quiet = await chain(["c", "b", "a"], { below: { a1: { parent: "a" } } });
+    expect(quiet.fold().textContent).toBe("2 handed-off sessions");
+  });
+
+  it("expands and collapses the older Threads from the line with Enter or Space, keeping focus on it", async () => {
+    const tree = await chain(["c", "b", "a"]);
+    const press = (key: string, repeat = false) =>
+      tree
+        .fold()
+        .dispatchEvent(
+          new KeyboardEvent("keydown", { key, repeat, bubbles: true, cancelable: true }),
+        );
+    tree.fold().focus();
+    press("Enter");
+    expect(tree.drawn()).toEqual(["b", "a"]);
+    expect(tree.fold().getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(tree.fold());
+    press(" ");
+    expect(tree.drawn()).toEqual([]);
+    expect(document.activeElement).toBe(tree.fold());
+    // A key held down does not toggle it again and again.
+    press("Enter", true);
+    expect(tree.drawn()).toEqual([]);
+  });
+
+  it("remembers on this device the chains expanded by hand, by the Thread each started from", async () => {
+    const storage = memoryStorage();
+    const first = await chain(["c", "b", "a"], { storage });
+    expect(storage.folds()).toEqual([]);
+    first.fold().click();
+    expect(storage.folds()).toEqual(["a"]);
+    // The trees the user expands are remembered as before, apart from the chains.
+    expect(storage.remembered()).toEqual([]);
+
+    // Desktop opens again: the chain is expanded as it was left.
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+    const again = await chain(["c", "b", "a"], { storage });
+    expect(again.fold().getAttribute("aria-expanded")).toBe("true");
+    expect(again.drawn()).toEqual(["b", "a"]);
+    // Collapsed again, it is forgotten.
+    again.fold().click();
+    expect(storage.folds()).toEqual([]);
+  });
+
+  it("remembers only the chains expanded most recently, up to a limit", async () => {
+    const older = Array.from(
+      { length: SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS },
+      (_, index) => `k${String(index)}`,
+    );
+    const storage = memoryStorage([], older);
+    const tree = await chain(["c", "b", "a"], { storage });
+    tree.fold().click();
+    const saved = storage.folds() as string[];
+    expect(saved).toHaveLength(SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS);
+    expect(saved.at(-1)).toBe("a");
+    expect(saved).not.toContain("k0");
+  });
+
+  it("expands the chain of an older Thread that is opened, for this window only", async () => {
+    const storage = memoryStorage();
+    const tree = await chain(["c", "b", "a"], { storage, open: "b" });
+    expect(tree.fold().getAttribute("aria-expanded")).toBe("true");
+    expect(tree.drawn()).toEqual(["b", "a"]);
+    expect(storage.folds()).toEqual([]);
+
+    // Collapsed by hand, it stays collapsed while that Thread is open, and when another opens.
+    tree.fold().click();
+    expect(tree.drawn()).toEqual([]);
+    await tree.open("c");
+    expect(tree.drawn()).toEqual([]);
+    // Opening an older Thread again expands its chain again; still nothing is remembered.
+    await tree.open("a");
+    expect(tree.drawn()).toEqual(["b", "a"]);
+    expect(storage.folds()).toEqual([]);
+  });
+
+  it("follows the older Threads' states on the line", async () => {
     const harness = createHarness();
     const list = sidebar();
     const top = makeListRow(list, "step4", "Top", { agentIcon: "claude-code" });
@@ -2246,23 +2119,19 @@ describe("context handoffs on Desktop", () => {
         origin: { harnessId: "codex", title: "Origin", status: "idle" },
       },
     });
-    const dotStates = () =>
-      [...top.item.querySelectorAll<HTMLElement>(".cxh-handoff-dot")].map((dot) =>
-        dot.getAttribute("data-dot-state"),
-      );
 
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("running", "idle") }),
     );
     await settle();
-    expect(dotStates()).toEqual(["running", "idle", "idle"]);
+    expect(foldIn(top.item, "origin").textContent).toBe("4 handed-off sessions · 1 running");
 
-    // step3 transitions running -> idle and step2 transitions idle -> waiting.
+    // step3 goes from running to idle, and step2 from idle to waiting.
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("idle", "waiting") }),
     );
     await settle();
-    expect(dotStates()).toEqual(["idle", "waiting", "idle"]);
+    expect(foldIn(top.item, "origin").textContent).toBe("4 handed-off sessions · 1 waiting");
   });
 
   it("leaves the sidebar unchanged when a link snapshot arrives after unload", async () => {
@@ -2290,6 +2159,179 @@ describe("context handoffs on Desktop", () => {
     expect(list.innerHTML).toBe(beforeHtml);
     expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
     expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  });
+});
+
+describe("handoffs between children of one parent on Desktop", () => {
+  async function settle(): Promise<void> {
+    for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
+  }
+
+  const TITLES: Record<string, string> = {
+    p: "Plan the checkout",
+    q: "Write the tests",
+    c1: "Map the payment API (continued)",
+    c2: "Check the edge cases",
+    c3: "Map the payment API",
+    e1: "List the callers",
+    e2: "Compare the fields",
+    f1: "Collect the samples",
+  };
+
+  /**
+   * p's tree in Desktop's sidebar, p and its child q expanded: q delegated c1, c2 and c3, which sort
+   * by id, and c1 continues c3. c1 delegated e1 and e2, c3 delegated f1; c2 runs. Without the
+   * handoff, c2 stands between c1 and c3.
+   */
+  async function siblings(
+    options: { open?: string; storage?: ReturnType<typeof memoryStorage>; lang?: string } = {},
+  ) {
+    document.documentElement.lang = options.lang ?? "en";
+    const scroll = document.createElement("div");
+    scroll.setAttribute("data-app-action-sidebar-scroll", "");
+    const list = document.createElement("div");
+    scroll.append(list);
+    const composer = document.createElement("div");
+    composer.setAttribute("data-above-composer-conversation-id", options.open ?? "elsewhere");
+    document.body.append(scroll, composer);
+    const storage = options.storage ?? memoryStorage(["p", "q"]);
+    const harness = createHarness({ storage });
+    const p = makeListRow(list, "p", must(TITLES.p));
+    harness.setRows([p.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { q: "p", c1: "q", c2: "q", c3: "q", e1: "c1", e2: "c1", f1: "c3" },
+      handoffs: { c1: { sourceThreadId: "c3", createdAtMs: 10 } },
+      nodes: Object.fromEntries(
+        Object.entries(TITLES).map(([threadId, title]) => [
+          threadId,
+          makeNode(threadId === "p" ? CODEX : PI, threadId === "c2" ? "running" : "idle", title),
+        ]),
+      ),
+    });
+    await settle();
+    const find = (selector: string, label: string) =>
+      must(p.item.querySelector<HTMLElement>(selector), label);
+    const row = (threadId: string) => find(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${threadId}"]`, threadId);
+    const fold = () => find(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}="c3"]`, "the line of c1's chain");
+    /** q's children as drawn: each Thread, whether it is an older one, and what its branch holds. */
+    const children = () =>
+      [
+        ...must(
+          row("q").parentElement?.querySelector(":scope > .cxh-tree-children"),
+          "q's children",
+        ).querySelectorAll<HTMLElement>(":scope > .cxh-tree-branch"),
+      ].map((branch) => [
+        branch
+          .querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
+          ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+        branch.hasAttribute("data-handed-off") ? "older" : "",
+        [...branch.children].map((child) => child.classList[0]),
+      ]);
+    return {
+      harness,
+      storage,
+      item: p.item,
+      row,
+      fold,
+      children,
+      toggle: (threadId: string) =>
+        find(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}="${threadId}"]`, `${threadId} toggle`),
+      /** Each branch on the way to the open Thread, with its place. */
+      way: () =>
+        [...p.item.querySelectorAll<HTMLElement>(`.cxh-tree-branch[${SIDEBAR_TREE_PATH_ATTRIBUTE}]`)].map(
+          (branch) => [
+            branch
+              .querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
+              ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+            branch.getAttribute(SIDEBAR_TREE_PATH_ATTRIBUTE),
+          ],
+        ),
+    };
+  }
+
+  /** Presses `key` where focus is; whether the extension handled it. */
+  const key = (name: string) => {
+    const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true });
+    must(document.activeElement, "focused element").dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  const row = "cxh-tree-row";
+  const line = "cxh-tree-summary-line";
+  const fold = "cxh-tree-handoff-fold";
+
+  it("keeps a handoff between two children next to each other under their parent, the older one folded", async () => {
+    const tree = await siblings();
+    // The chain stands where c1 stands: c1 with its summary, then the line; c3 is folded.
+    expect(tree.children()).toEqual([
+      ["c1", "", [row, line, fold]],
+      ["c2", "", [row]],
+    ]);
+    expect(tree.fold().textContent).toBe("1 handed-off session");
+    expect(tree.fold().getAttribute("aria-expanded")).toBe("false");
+    expect(tree.fold().getAttribute("aria-label")).toBe(
+      "Map the payment API (continued), 1 handed-off session, expand",
+    );
+    // The parent's counts stay as they were: c3 and its tree are still among its Threads.
+    expect(tree.toggle("p").getAttribute("aria-label")).toBe("Collapse 7 child sessions");
+    expect(tree.toggle("q").getAttribute("aria-label")).toBe("Collapse 6 child sessions");
+
+    // Expanded, c3 follows c1's line at the same level, set behind, its own summary under it.
+    tree.fold().click();
+    expect(tree.children()).toEqual([
+      ["c1", "", [row, line, fold]],
+      ["c3", "older", [row, line]],
+      ["c2", "", [row]],
+    ]);
+    expect(tree.fold().textContent).toBe("Collapse handed-off sessions");
+    const indent = (threadId: string) =>
+      tree.row(threadId).parentElement?.style.getPropertyValue("--cxh-indent");
+    expect(indent("c3")).toBe(indent("c1"));
+    expect(tree.toggle("q").getAttribute("aria-label")).toBe("Collapse 6 child sessions");
+    expect(tree.storage.folds()).toEqual(["c3"]);
+  });
+
+  it("says the same in Chinese", async () => {
+    const tree = await siblings({ lang: "zh-CN" });
+    expect(tree.fold().textContent).toBe("1 个已转接会话");
+    expect(tree.fold().getAttribute("aria-label")).toBe(
+      "Map the payment API (continued)，1 个已转接会话，展开",
+    );
+  });
+
+  it("moves with ↑ and ↓ through the rows as drawn, and with ← from an older child to its real parent", async () => {
+    const tree = await siblings();
+    tree.row("c1").focus();
+    // Folded, the older child is skipped.
+    expect(key("ArrowDown")).toBe(true);
+    expect(document.activeElement).toBe(tree.row("c2"));
+
+    tree.fold().click();
+    tree.row("c1").focus();
+    expect(key("ArrowDown")).toBe(true);
+    expect(document.activeElement).toBe(tree.row("c3"));
+    expect(key("ArrowDown")).toBe(true);
+    expect(document.activeElement).toBe(tree.row("c2"));
+    expect(key("ArrowUp")).toBe(true);
+    expect(document.activeElement).toBe(tree.row("c3"));
+    // ← on the older child goes to q, the parent it was delegated from.
+    expect(key("ArrowLeft")).toBe(true);
+    expect(document.activeElement).toBe(tree.row("q"));
+  });
+
+  it("expands the chain of an older child that is opened, and draws the way to it through its siblings above it", async () => {
+    const tree = await siblings({ open: "c3" });
+    expect(tree.fold().getAttribute("aria-expanded")).toBe("true");
+    expect(tree.row("c3").getAttribute("aria-current")).toBe("page");
+    expect(tree.way()).toEqual([
+      ["q", "turn"],
+      ["c1", "pass"],
+      ["c3", "turn"],
+    ]);
+    // Expanded for this window only.
+    expect(tree.storage.folds()).toEqual([]);
   });
 });
 
@@ -3293,9 +3335,13 @@ describe("the turn of the expand arrow", () => {
   });
 });
 
-/** Desktop's local storage, as the extension reads and writes it. */
-function memoryStorage(initial: readonly string[] = []) {
+/**
+ * Desktop's local storage, as the extension reads and writes it: the Threads expanded at first,
+ * and the handoff chains, by where they started, when given.
+ */
+function memoryStorage(initial: readonly string[] = [], folds?: readonly string[]) {
   const values = new Map([[SIDEBAR_THREAD_TREE_EXPANDED_KEY, JSON.stringify(initial)]]);
+  if (folds) values.set(SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY, JSON.stringify(folds));
   return {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => {
@@ -3303,7 +3349,9 @@ function memoryStorage(initial: readonly string[] = []) {
     },
     /** The Threads the extension remembers as expanded. */
     remembered: (): unknown => JSON.parse(values.get(SIDEBAR_THREAD_TREE_EXPANDED_KEY) ?? "[]"),
-  } satisfies ExpandedStorage & { remembered(): unknown };
+    /** The handoff chains the extension remembers as expanded, by the Thread each started from. */
+    folds: (): unknown => JSON.parse(values.get(SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY) ?? "[]"),
+  } satisfies ExpandedStorage & { remembered(): unknown; folds(): unknown };
 }
 
 describe("what the tree remembers as expanded", () => {
@@ -4303,14 +4351,25 @@ describe("the visual marks together with the summary, the arrows and the keys", 
   /** The pair in place of its older Thread's row; the chain on its newest Thread's own row. */
   const ON_NEWEST_CHAIN = ["h1", "t3", "k3", "h2", "t4", "k2", "k1"];
 
-  async function handoffTrees(rows: readonly string[], remembered: readonly string[] = []) {
+  /**
+   * `remembered` are the Threads expanded at first; `folds` the chains whose older Threads show, by
+   * the Thread each started from: both of them unless said otherwise.
+   */
+  async function handoffTrees(
+    rows: readonly string[],
+    remembered: readonly string[] = [],
+    folds: readonly string[] = ["h1", "k1"],
+  ) {
     document.documentElement.lang = "en";
     const scroll = document.createElement("div");
     scroll.setAttribute("data-app-action-sidebar-scroll", "");
     const list = document.createElement("div");
     scroll.append(list);
     document.body.append(scroll);
-    const harness = createHarness({ storage: memoryStorage(remembered) }, { watchUnread: true });
+    const harness = createHarness(
+      { storage: memoryStorage(remembered, folds) },
+      { watchUnread: true },
+    );
     const made = rows.map((threadId) =>
       makeListRow(list, threadId, must(HANDOFF_TITLES[threadId]), { agentIcon: "codex" }),
     );
@@ -4371,15 +4430,15 @@ describe("the visual marks together with the summary, the arrows and the keys", 
   }
 
   /**
-   * The members of a handoff group drawn by codexhost, in order: each with its place on the rail
-   * and what its branch holds, its row first.
+   * The members of a handoff group drawn by codexhost, in order: each as the newest Thread or an
+   * older one, with what its branch holds, its row first.
    */
   const membersIn = (group: Element) =>
     [...group.querySelectorAll<HTMLElement>(":scope > .cxh-tree-branch")].map((branch) => [
       branch
         .querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
         ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
-      branch.getAttribute("data-handoff"),
+      branch.hasAttribute("data-handed-off") ? "older" : "newest",
       [...branch.children].map((child) => child.classList[0]),
     ]);
 
@@ -4410,16 +4469,16 @@ describe("the visual marks together with the summary, the arrows and the keys", 
   }
 
   /**
-   * The rule of desktop.css that sets the earlier Threads of a handoff group behind the newest
-   * one. jsdom resolves no `var()` colors, so a title is behind when the rule's selector matches.
+   * The rule of desktop.css that sets the older Threads of a handoff group behind the newest one.
+   * jsdom resolves no `var()` colors, so a title is behind when the rule's selector matches.
    */
   function behindSelector(css: string): string {
     const rules = [...css.replace(/\/\*[\s\S]*?\*\//gu, "").matchAll(/([^{}]+)\{([^{}]*)\}/gu)];
     const rule = rules.find(
       ([, selector = "", body = ""]) =>
-        selector.includes('[data-handoff="middle"]') &&
+        selector.includes("[data-handed-off]") &&
         selector.includes(".cxh-tree-title") &&
-        body.includes("--color-text-secondary"),
+        body.includes("--color-text-tertiary"),
     );
     return must(rule?.[1], "the rule that sets earlier Threads behind")
       .replace(/\s+/gu, " ")
@@ -4545,8 +4604,8 @@ describe("the visual marks together with the summary, the arrows and the keys", 
     expect(document.activeElement).toBe(tree.row("b2"));
   });
 
-  // 4. The handoff rail × A2/A3
-  it("runs the handoff rail past the new summary lines of members with Threads of their own", async () => {
+  // 4. The handoff fold × A2/A3
+  it("puts the line of the older Threads after the newest one's summary line, each member's own summary under its row", async () => {
     for (const [rows, pairOnRow] of [
       [ON_NEWEST_PAIR, true],
       [ON_NEWEST_CHAIN, false],
@@ -4554,12 +4613,12 @@ describe("the visual marks together with the summary, the arrows and the keys", 
       const tree = await handoffTrees(rows);
       const row = "cxh-tree-row";
       const line = "cxh-tree-summary-line";
-      // On a native root, the summary line right under the row starts the rail at its icon.
+      const fold = "cxh-tree-handoff-fold";
+      // On a native root: its row, its summary line, then the line of the older Threads and them.
       const native = pairOnRow ? "h2" : "k3";
       const item = tree.itemOf(native);
       const head = tree.summaryLine(native);
       expect(head.parentElement).toBe(item);
-      expect(head.hasAttribute("data-handoff-head")).toBe(true);
       expect(head.previousElementSibling?.hasAttribute("data-app-action-sidebar-thread-row")).toBe(
         true,
       );
@@ -4567,28 +4626,30 @@ describe("the visual marks together with the summary, the arrows and the keys", 
         item.querySelector(`:scope > [data-codexhost-sidebar-tree-handoff="${native}"]`),
         "the later members",
       );
+      expect(head.nextElementSibling).toBe(later);
+      expect(later.firstElementChild?.className).toBe(fold);
       expect(membersIn(later)).toEqual(
         pairOnRow
-          ? [["h1", "last", [row, line]]]
+          ? [["h1", "older", [row, line]]]
           : [
-              ["k2", "middle", [row, line]],
-              ["k1", "last", [row, line]],
+              ["k2", "older", [row, line]],
+              ["k1", "older", [row, line]],
             ],
       );
-      // A group drawn in place of a member's row: every member is a branch, its summary line in it.
+      // A group drawn in place of a member's row: every member is a branch, its summary line in
+      // it, and the newest one's branch ends with the line of the older Threads.
       const drawnIn = tree.itemOf(pairOnRow ? "k2" : "h1");
       const drawn = must(drawnIn.querySelector(":scope > .cxh-tree-virtual"), "drawn group");
-      expect(drawn.hasAttribute("data-handoff")).toBe(true);
       expect(membersIn(drawn)).toEqual(
         pairOnRow
           ? [
-              ["k3", "first", [row, line]],
-              ["k2", "middle", [row, line]],
-              ["k1", "last", [row, line]],
+              ["k3", "newest", [row, line, fold]],
+              ["k2", "older", [row, line]],
+              ["k1", "older", [row, line]],
             ]
           : [
-              ["h2", "first", [row, line]],
-              ["h1", "last", [row, line]],
+              ["h2", "newest", [row, line, fold]],
+              ["h1", "older", [row, line]],
             ],
       );
 
@@ -5335,15 +5396,19 @@ describe("the open Thread's tree on Desktop", () => {
   /**
    * A handoff group: n continues o. Each delegated Threads of its own, o two levels deep. `rows`
    * is the order of their Desktop rows: n first puts the group on n's own row, o first draws it
-   * in place of o's row.
+   * in place of o's row. `folds` are the chains remembered as expanded: o's, unless said otherwise.
    */
-  async function handoffGroup(rows: readonly ["n", "o"] | readonly ["o", "n"], open: string) {
+  async function handoffGroup(
+    rows: readonly ["n", "o"] | readonly ["o", "n"],
+    open: string,
+    folds: readonly string[] = ["o"],
+  ) {
     document.documentElement.lang = "en";
     const list = document.createElement("div");
     const composer = document.createElement("div");
     composer.setAttribute("data-above-composer-conversation-id", open);
     document.body.append(list, composer);
-    const harness = createHarness({ storage: memoryStorage(["n", "o", "o1"]) });
+    const harness = createHarness({ storage: memoryStorage(["n", "o", "o1"], folds) });
     const made = rows.map((threadId) => makeListRow(list, threadId, `Plan ${threadId}`));
     harness.setRows(made.map(({ row }) => row));
     const threads = ["n", "n1", "o", "o1", "o2", "o11"];
@@ -5357,51 +5422,42 @@ describe("the open Thread's tree on Desktop", () => {
       ),
     });
     await settle();
-    /** The handoff rail: where every element it passes sits on it. */
-    const rail = () =>
-      [...list.querySelectorAll("[data-handoff], [data-handoff-head]")].map((element) =>
-        [
-          threadOf(element),
-          element.getAttribute("data-handoff") ?? "",
-          element.hasAttribute("data-handoff-head") ? "head" : "",
-        ].join(" "),
-      );
-    return { tone: () => toneIn(list), rail };
+    return { tone: () => toneIn(list) };
   }
 
-  it("draws only the open Thread's tree of a handoff group, and leaves the rail as it is", async () => {
+  it("draws only the open Thread's tree of a handoff group", async () => {
     for (const rows of [
       ["n", "o"],
       ["o", "n"],
     ] as const) {
       const untouched = await handoffGroup(rows, "elsewhere");
-      const rail = untouched.rail();
       expect(untouched.tone().groups, rows.join()).toEqual({ n: "-", o: "-", o1: "-" });
       for (const stop of cleanups.splice(0)) stop();
       document.body.replaceChildren();
 
-      // The older Thread's grandchild: its tree only; n's tree and the rail stay as they were.
-      const older = await handoffGroup(rows, "o11");
-      expect(older.tone(), rows.join()).toEqual({
-        groups: { n: "-", o: "dim way", o1: "dim way" },
-        // On n's own row, n is Desktop's row; drawn in place of o's, it is a branch too.
-        branches: {
-          ...(rows[0] === "o" ? { n: "-" } : {}),
-          n1: "-",
-          o: "-",
-          o1: "turn",
-          o11: "turn",
-          o2: "-",
-        },
-      });
-      expect(older.rail(), rows.join()).toEqual(rail);
-      for (const stop of cleanups.splice(0)) stop();
-      document.body.replaceChildren();
+      // The older Thread's grandchild: its tree only, n's tree stays as it was. Opening it
+      // expands the chain even when the chain was not remembered as expanded.
+      for (const folds of [["o"], []]) {
+        const older = await handoffGroup(rows, "o11", folds);
+        expect(older.tone(), `${rows.join()} ${folds.join()}`).toEqual({
+          groups: { n: "-", o: "dim way", o1: "dim way" },
+          // On n's own row, n is Desktop's row; drawn in place of o's, it is a branch too.
+          branches: {
+            ...(rows[0] === "o" ? { n: "-" } : {}),
+            n1: "-",
+            o: "-",
+            o1: "turn",
+            o11: "turn",
+            o2: "-",
+          },
+        });
+        for (const stop of cleanups.splice(0)) stop();
+        document.body.replaceChildren();
+      }
 
       // The newest Thread itself: all of its tree, and nothing of the older one's.
       const newest = await handoffGroup(rows, "n");
       expect(newest.tone().groups, rows.join()).toEqual({ n: "full", o: "-", o1: "-" });
-      expect(newest.rail(), rows.join()).toEqual(rail);
       for (const stop of cleanups.splice(0)) stop();
       document.body.replaceChildren();
     }
@@ -5523,6 +5579,232 @@ describe("the open Thread's tree on Desktop", () => {
       }
     });
   });
+
+  describe("observer scoping on Desktop", () => {
+    const flushObserverFrame = async () => {
+      await new Promise((done) => setTimeout(done, 0));
+      await new Promise((done) => requestAnimationFrame(() => done(undefined)));
+      await settle();
+    };
+
+    it("ignores conversation-area streaming outside the sidebar without querying added nodes", async () => {
+      const scroll = document.createElement("div");
+      scroll.setAttribute("data-app-action-sidebar-scroll", "");
+      const list = document.createElement("div");
+      scroll.append(list);
+      const main = document.createElement("main");
+      const transcript = document.createElement("div");
+      const composer = document.createElement("div");
+      composer.setAttribute("data-above-composer-conversation-id", "elsewhere");
+      main.append(transcript, composer);
+      document.body.append(scroll, main);
+
+      const harness = createHarness();
+      const parent = makeListRow(list, "parent", "Parent", { agentIcon: "codex" });
+      const child = makeListRow(list, "child", "Child", { agentIcon: "pi" });
+      harness.setRows([parent.row, child.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { child: "parent" },
+        nodes: {
+          parent: makeNode(CODEX, "idle", "Parent"),
+          child: makeNode(PI, "idle", "Child"),
+        },
+      });
+      await flushObserverFrame();
+
+      const msg = document.createElement("div");
+      msg.innerHTML = `<pre><code>streaming response</code></pre>`;
+      const msgQuerySpy = vi.spyOn(msg, "querySelector");
+      const tooltip = document.createElement("div");
+      tooltip.setAttribute("data-radix-popper-content-wrapper", "");
+      tooltip.innerHTML = `<span>Tooltip</span>`;
+      const tooltipQuerySpy = vi.spyOn(tooltip, "querySelector");
+      const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+      transcript.append(msg);
+      msg.remove();
+      document.body.append(tooltip);
+      tooltip.remove();
+      await settle();
+
+      expect(msgQuerySpy).not.toHaveBeenCalled();
+      expect(tooltipQuerySpy).not.toHaveBeenCalled();
+      expect(rafSpy).not.toHaveBeenCalled();
+      rafSpy.mockRestore();
+    });
+
+    it("still follows composer changes and sidebar remounts once scoped to the sidebar", async () => {
+      const shell = document.createElement("div");
+      const sidebarHost = document.createElement("div");
+      const scroll = document.createElement("div");
+      scroll.setAttribute("data-app-action-sidebar-scroll", "");
+      const list = document.createElement("div");
+      scroll.append(list);
+      sidebarHost.append(scroll);
+
+      const main = document.createElement("main");
+      const transcript = document.createElement("div");
+      const composer = document.createElement("div");
+      composer.setAttribute("data-above-composer-conversation-id", "elsewhere");
+      main.append(transcript, composer);
+      shell.append(sidebarHost, main);
+      document.body.append(shell);
+
+      const harness = createHarness();
+      const parent = makeListRow(list, "parent", "Parent", { agentIcon: "codex" });
+      const child = makeListRow(list, "child", "Child", { agentIcon: "pi" });
+      harness.setRows([parent.row, child.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { child: "parent" },
+        nodes: {
+          parent: makeNode(CODEX, "idle", "Parent"),
+          child: makeNode(PI, "idle", "Child"),
+        },
+      });
+      await flushObserverFrame();
+      expect(parent.item.hasAttribute("data-cx-sidebar-thread-tree-root-collapsed")).toBe(true);
+
+      // Composer attribute change still reveals the open child.
+      composer.setAttribute("data-above-composer-conversation-id", "child");
+      await flushObserverFrame();
+      expect(
+        parent.item
+          .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
+          ?.getAttribute("aria-current"),
+      ).toBe("page");
+
+      // Replacing the composer portal element with a new one still updates the open thread.
+      composer.remove();
+      const nextComposer = document.createElement("div");
+      nextComposer.setAttribute("data-above-composer-conversation-id", "elsewhere");
+      main.append(nextComposer);
+      await flushObserverFrame();
+      expect(
+        parent.item
+          .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
+          ?.getAttribute("aria-current"),
+      ).toBeNull();
+
+      // Remounting the sidebar scroll container rebinds observation to the new container.
+      scroll.remove();
+      const scroll2 = document.createElement("div");
+      scroll2.setAttribute("data-app-action-sidebar-scroll", "");
+      const list2 = document.createElement("div");
+      scroll2.append(list2);
+      sidebarHost.append(scroll2);
+      const parent2 = makeListRow(list2, "parent", "Old Title", { agentIcon: "codex" });
+      const child2 = makeListRow(list2, "child", "Child", { agentIcon: "pi" });
+      harness.setRows([parent2.row, child2.row]);
+      await flushObserverFrame();
+      parent2.row.element.setAttribute("data-app-action-sidebar-thread-title", "Renamed");
+      await flushObserverFrame();
+
+      const msg = document.createElement("div");
+      msg.innerHTML = `<p>stream after remount</p>`;
+      const msgQuerySpy = vi.spyOn(msg, "querySelector");
+      transcript.append(msg);
+      await flushObserverFrame();
+      expect(msgQuerySpy).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("what codexhost 0.35.0 counts and presses when it pages a project again on Desktop", () => {
+  /**
+   * codex-host#1665: reopening a project, codexhost counts Desktop's rows in its list, then presses
+   * the one button that reads "Show more" until as many rows are back.
+   */
+  const NATIVE_ROW = "[data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-host-id]";
+  const SHOW_MORE = /^(展开显示|Show more|Show all)$/u;
+  const showMoreButtons = (scope: Element) =>
+    [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].filter((button) =>
+      SHOW_MORE.test((button.textContent ?? "").trim()),
+    );
+
+  async function settleAll(): Promise<void> {
+    for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
+  }
+
+  for (const lang of ["zh-CN", "en"]) {
+    it(`adds no row codexhost would count and no button it would press (${lang})`, async () => {
+      document.documentElement.lang = lang;
+      const scroll = document.createElement("div");
+      scroll.setAttribute("data-app-action-sidebar-scroll", "");
+      const list = document.createElement("div");
+      scroll.append(list);
+      document.body.append(scroll);
+      // Desktop's rows: an expanded parent and one of its children, a collapsed parent, a handoff
+      // pair and a chain of three. Desktop's own "Show more" ends the list.
+      const rows = [
+        makeListRow(list, "p1", "Parent", { agentIcon: "codex" }),
+        makeListRow(list, "a2", "Child with a row", { agentIcon: "pi" }),
+        makeListRow(list, "q1", "Collapsed parent", { agentIcon: "codex" }),
+        makeListRow(list, "h2", "Plan (continued)", { agentIcon: "codex" }),
+        makeListRow(list, "h1", "Plan", { agentIcon: "codex" }),
+        makeListRow(list, "k3", "Notes (continued 2)", { agentIcon: "codex" }),
+        makeListRow(list, "k2", "Notes (continued)", { agentIcon: "codex" }),
+        makeListRow(list, "k1", "Notes", { agentIcon: "codex" }),
+      ];
+      for (const { row } of rows)
+        row.element.setAttribute("data-app-action-sidebar-thread-host-id", "local");
+      const showMore = document.createElement("button");
+      showMore.type = "button";
+      showMore.textContent = lang === "en" ? "Show more" : "展开显示";
+      list.append(showMore);
+      const before = new Set(list.querySelectorAll("*"));
+      expect(list.querySelectorAll(NATIVE_ROW)).toHaveLength(rows.length);
+
+      // The parent is expanded and the pair's earlier Thread shown; the chain stays folded.
+      const harness = createHarness({ storage: memoryStorage(["p1"], ["h1"]) });
+      harness.setRows(rows.map(({ row }) => row));
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { a1: "p1", a2: "p1", b1: "q1", b2: "q1" },
+        handoffs: {
+          h2: { sourceThreadId: "h1", createdAtMs: 20 },
+          k3: { sourceThreadId: "k2", createdAtMs: 12 },
+          k2: { sourceThreadId: "k1", createdAtMs: 11 },
+        },
+        nodes: {
+          p1: makeNode(CODEX, "idle", "Parent"),
+          a1: makeNode(PI, "running", "Child without a row"),
+          a2: makeNode(PI, "idle", "Child with a row"),
+          q1: makeNode(CODEX, "idle", "Collapsed parent"),
+          b1: makeNode(PI, "waiting", "Hidden child"),
+          b2: makeNode(PI, "idle", "Another hidden child"),
+          h2: makeNode(CODEX, "idle", "Plan (continued)"),
+          h1: makeNode(CODEX, "idle", "Plan"),
+          k3: makeNode(CODEX, "idle", "Notes (continued 2)"),
+          k2: makeNode(CODEX, "idle", "Notes (continued)"),
+          k1: makeNode(CODEX, "idle", "Notes"),
+        },
+      });
+      await settleAll();
+
+      const added = [...list.querySelectorAll<HTMLElement>("*")].filter((node) => !before.has(node));
+      // The extension drew child rows, a summary line, handed-off lines and their buttons.
+      expect(added.some((node) => node.hasAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE))).toBe(true);
+      expect(added.some((node) => node.hasAttribute(SIDEBAR_TREE_EXPAND_ATTRIBUTE))).toBe(true);
+      expect(added.filter((node) => node.hasAttribute(SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE))).toHaveLength(2);
+      // None of it carries what marks a row of Desktop's ...
+      expect(
+        added.filter(
+          (node) =>
+            node.hasAttribute("data-app-action-sidebar-thread-row") ||
+            node.hasAttribute("data-app-action-sidebar-thread-host-id"),
+        ),
+      ).toEqual([]);
+      // ... so codexhost counts Desktop's rows alone, the ones the extension hides included.
+      expect(list.querySelectorAll(NATIVE_ROW)).toHaveLength(rows.length);
+      // Nothing it added reads as Desktop's button, which stays the only one codexhost presses.
+      expect(added.filter((node) => SHOW_MORE.test((node.textContent ?? "").trim()))).toEqual([]);
+      expect(showMoreButtons(list)).toEqual([showMore]);
+    });
+  }
 });
 
 it("updates active highlights when retained pages switch without changing their Composer nodes", async () => {
@@ -5532,19 +5814,25 @@ it("updates active highlights when retained pages switch without changing their 
     page.setAttribute("data-app-shell-active-page", String(active));
     const composer = document.createElement("div");
     composer.setAttribute("data-above-composer-conversation-id", id);
-    Object.defineProperty(composer, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 32)] });
+    Object.defineProperty(composer, "getClientRects", {
+      value: () => [new DOMRect(0, 0, 100, 32)],
+    });
     page.append(composer);
     document.body.append(page);
     return page;
   };
   const one = shell("child-a", true);
   const two = shell("child-b", false);
+  const unrelated = document.createElement("div");
+  document.body.append(unrelated);
   const list = document.createElement("div");
+  list.setAttribute("data-app-action-sidebar-scroll", "");
   document.body.append(list);
   const parent = makeListRow(list, "parent", "Parent");
   h.setRows([parent.row]);
   h.setTree({
-    revision: 1, truncated: false,
+    revision: 1,
+    truncated: false,
     parents: { "child-a": "parent", "child-b": "parent" },
     nodes: {
       parent: makeNode(CODEX, "idle", "Parent"),
@@ -5555,6 +5843,16 @@ it("updates active highlights when retained pages switch without changing their 
   const active = () =>
     parent.item.querySelector('[aria-current="page"]')?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE);
   expect(active()).toBe("child-a");
+  await settle();
+  const queries = vi.spyOn(document, "querySelectorAll");
+  unrelated.setAttribute("aria-hidden", "true");
+  await settle();
+  expect(
+    queries.mock.calls.some(([selector]) =>
+      selector.includes("data-above-composer-conversation-id"),
+    ),
+  ).toBe(false);
+  queries.mockRestore();
   one.setAttribute("data-app-shell-active-page", "false");
   two.setAttribute("data-app-shell-active-page", "true");
   await vi.waitFor(() => expect(active()).toBe("child-b"));
@@ -5569,12 +5867,15 @@ it.each(["none", "local row", "local tree", "other SSH row"] as const)(
   (collision) => {
     const host = "remote-ssh-codex-managed:focus";
     let receive!: (tree: ThreadTreeSnapshot | null) => void;
-    const h = createHarness({}, {
-      watchHostTree(id, callback) {
-        if (id === host) receive = callback;
-        return () => {};
+    const h = createHarness(
+      {},
+      {
+        watchHostTree(id, callback) {
+          if (id === host) receive = callback;
+          return () => {};
+        },
       },
-    });
+    );
     const list = document.createElement("div");
     const portal = document.createElement("div");
     portal.setAttribute("data-above-composer-conversation-id", "child");
@@ -5585,21 +5886,32 @@ it.each(["none", "local row", "local tree", "other SSH row"] as const)(
     const rows = [parent.row];
     if (collision === "local row") rows.push(makeListRow(list, "child", "Local").row);
     if (collision === "other SSH row")
-      rows.push(makeListRow(list, "child", "Other SSH", { hostId: "remote-ssh:other", isLocal: false }).row);
+      rows.push(
+        makeListRow(list, "child", "Other SSH", { hostId: "remote-ssh:other", isLocal: false }).row,
+      );
     h.setRows(rows);
     if (collision === "local tree") {
       h.setTree({
         revision: 1,
         truncated: false,
         parents: { child: "local-parent" },
-        nodes: { "local-parent": makeNode(CODEX, "idle", "Local parent"), child: makeNode(PI, "idle", "Local child") },
+        nodes: {
+          "local-parent": makeNode(CODEX, "idle", "Local parent"),
+          child: makeNode(PI, "idle", "Local child"),
+        },
       });
     }
-    receive(threadTreeSnapshotSchema.parse({
-      revision: 1, truncated: false, parents: { child: "parent" },
-      nodes: { parent: makeNode(CODEX, "idle", "Parent"), child: makeNode(PI, "idle", "Child") },
-    }));
-    const toggle = must(parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`));
+    receive(
+      threadTreeSnapshotSchema.parse({
+        revision: 1,
+        truncated: false,
+        parents: { child: "parent" },
+        nodes: { parent: makeNode(CODEX, "idle", "Parent"), child: makeNode(PI, "idle", "Child") },
+      }),
+    );
+    const toggle = must(
+      parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`),
+    );
     expect(toggle.getAttribute("aria-expanded")).toBe(collision === "none" ? "true" : "false");
     if (collision !== "none") toggle.click();
     const child = must(parent.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`));
@@ -5646,11 +5958,11 @@ it("opens unmounted SSH children on the owning Host and reports isolated unread 
   for (const cb of callbacks.values()) cb(tree);
   const [one, two] = roots;
   const [first, second] = hosts;
-  const portal=document.createElement("div");
-  portal.setAttribute("data-above-composer-conversation-id","child");
+  const portal = document.createElement("div");
+  portal.setAttribute("data-above-composer-conversation-id", "child");
   document.body.append(portal);
-  h.setRows(roots.map(p=>p.row));
-  expect(roots.every(p=>p.item.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`))).toBe(true);
+  h.setRows(roots.map((p) => p.row));
+  expect(roots.every((p) => p.item.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`))).toBe(true);
   const sub = must(h.unreadSubscriptions.find((s) => s.host === second));
   sub.deliver({ child: true, parent: false });
   await settle();
@@ -5794,4 +6106,13 @@ it("keeps known unread markers while replacing the projected set, then accepts i
   await settle();
   expect(first.stopped).toBe(true);
   expect(r.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
+});
+
+it("releases the Harness presentation subscription exactly once on disposal", () => {
+  const stop = vi.fn();
+  const onHarnessChange = vi.fn(() => stop);
+  const h = createHarness({}, { onHarnessChange });
+  expect(onHarnessChange).toHaveBeenCalledOnce();
+  h.dispose();
+  expect(stop).toHaveBeenCalledOnce();
 });

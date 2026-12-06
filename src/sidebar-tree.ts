@@ -1,11 +1,11 @@
-import {createUnreadTracker} from "./unread-tracker.js";
+import { createUnreadTracker } from "./unread-tracker.js";
 import {
-  liveHistory,
-  historyKey,
-  isHistoryKey,
-  matchesHistoryRow,
-  projectHistory,
-  type History,
+  remoteTreeFromSnapshot,
+  remoteThreadKey,
+  isRemoteThreadKey,
+  matchesRemoteThreadRow,
+  projectRemoteTree,
+  type RemoteTree,
 } from "./ssh-tree.js";
 import type {
   DesktopExtensionApiV1,
@@ -17,8 +17,9 @@ import type {
 } from "@codexhost/shared-contracts";
 import {
   EMPTY_MERGED_HANDOFFS,
+  handedOffLabel,
+  handedOffParts,
   handoffChainKey,
-  isHandoffChainFoldable,
   mergeHandoffs,
   sameHandoffs,
   type MergedHandoffSnapshot,
@@ -56,8 +57,10 @@ import { pathColorOf, type PathColor } from "./path-color.js";
 import {
   planSidebarThreadTree,
   sidebarThreadTreeBranchesBelow,
+  sidebarThreadTreeHandoffChains,
   sidebarThreadTreeWay,
   type SidebarThreadTreeActivity,
+  type SidebarThreadTreeHandoffFold,
   type SidebarThreadTreeRoot,
   type SidebarThreadTreeRowInput,
   type SidebarThreadTreeRowPlan,
@@ -67,7 +70,8 @@ import {
 
 /**
  * Shows the Threads a sidebar Thread delegated under it, as the Web sidebar tree does, and keeps
- * Threads that continue one another after a context handoff next to each other.
+ * Threads that continue one another after a context handoff next to each other, the older ones
+ * folded under the newest until the user expands them.
  *
  * The parent relation, context handoffs and Thread states come from `api.threads.watchTree`, and
  * mounted sidebar rows come from `api.sidebar.observeRows`. codexhost before 0.29.0 reports no
@@ -100,6 +104,10 @@ const MENU_SETTLE_CHECKS = 2;
 const MAX_REMEMBERED_EXPANDED = 500;
 const PLAIN: SidebarThreadTreeRowPlan = { kind: "plain" };
 export const SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
+/** The handoff chains the user expanded, by the Thread each started from. */
+export const SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY = "codexhost.sidebar-thread-tree.handoff-folds.v1";
+/** At most this many expanded handoff chains are remembered, the latest ones. */
+export const SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS = 200;
 
 export type SidebarTreeLocale = "en" | "zh-CN";
 
@@ -137,6 +145,9 @@ export function sidebarThreadTreeLabels(locale: SidebarTreeLocale): SidebarThrea
           : `${part}, open the first of ${count}, “${title}”`,
     // Desktop's own name for the menu it opens.
     actions: chinese ? "聊天操作" : "Chat actions",
+    // The same words as on the Web.
+    handedOff: (fold) => handedOffParts(fold, chinese),
+    handedOffLabel: (title, fold) => handedOffLabel(title, fold, chinese),
   };
 }
 
@@ -152,9 +163,10 @@ export interface SidebarThreadTreeOptions {
   root?: Document;
 }
 
-function readExpanded(storage: ExpandedStorage | null): Set<string> {
+/** The Thread ids saved under `key`. */
+function readIds(storage: ExpandedStorage | null, key: string): Set<string> {
   try {
-    const value: unknown = JSON.parse(storage?.getItem(SIDEBAR_THREAD_TREE_EXPANDED_KEY) ?? "[]");
+    const value: unknown = JSON.parse(storage?.getItem(key) ?? "[]");
     if (Array.isArray(value))
       return new Set(value.filter((id): id is string => typeof id === "string" && id.length > 0));
   } catch {
@@ -190,12 +202,10 @@ function mapTreeStatus(status: ThreadTreeStatus): SidebarThreadTreeStatus {
   return "idle";
 }
 
-function defaultIsRowListVisible(row: HTMLElement): boolean {
-  const list = row.closest('[role="listitem"]')?.parentElement;
-  if (!list) return false;
+function defaultIsListVisible(list: HTMLElement): boolean {
   if (list.getClientRects().length > 0) return true;
   // In non-layout environments (e.g. jsdom), no element reports client rects unless mocked.
-  const doc = row.ownerDocument;
+  const doc = list.ownerDocument;
   return (doc.body ?? doc.documentElement).getClientRects().length === 0;
 }
 
@@ -233,64 +243,6 @@ interface MountedRow {
   threadId: string;
 }
 
-/** A recent child can serve as a virtual parent only when the project is not already showing that tree. */
-function preferProjectTree(
-  rows: readonly (MountedRow & SidebarThreadTreeRowInput & { renderable: boolean })[],
-  plans: Map<string, SidebarThreadTreeRowPlan>,
-  nodes: Readonly<Record<string, ThreadTreeNode>>,
-  focus: Element | null,
-): void {
-  const projectChildren = new Map<string, Set<string>>();
-  for (const row of rows) {
-    const plan = plans.get(row.key);
-    if (
-      plan?.kind !== "root" ||
-      plan.handoff?.length ||
-      !row.renderable ||
-      !row.element.closest("[data-app-action-sidebar-project-list-id]") ||
-      row.element.closest('[hidden],[inert],[aria-hidden="true"]')
-    )
-      continue;
-    let children = projectChildren.get(plan.tree.threadId);
-    if (!children) projectChildren.set(plan.tree.threadId, (children = new Set()));
-    for (const node of plan.tree.nodes) children.add(node.threadId);
-  }
-  if (!projectChildren.size) return;
-  const duplicates = new Map<string, Set<string>>();
-  for (const row of rows) {
-    const plan = plans.get(row.key);
-    if (
-      plan?.kind !== "virtual" ||
-      plan.handoff?.length ||
-      row.element.closest("[data-app-action-sidebar-project-list-id]") ||
-      row.element
-        .closest("[data-sidebar-project-container-id]")
-        ?.getAttribute("data-sidebar-project-container-id") !== "chats"
-    )
-      continue;
-    const drawn = projectChildren.get(plan.tree.threadId);
-    if (drawn) duplicates.set(row.list + ":" + plan.tree.threadId, drawn);
-  }
-  if (!duplicates.size) return;
-  for (const row of rows) {
-    const plan = plans.get(row.key);
-    if (plan?.kind !== "virtual" && plan?.kind !== "hidden") continue;
-    const rootId = plan.kind === "virtual" ? plan.tree.threadId : plan.rootId;
-    const drawn = duplicates.get(row.list + ":" + rootId);
-    if (!drawn) continue;
-    const hide =
-      row.renderable &&
-      drawn.has(row.threadId) &&
-      nodes[row.threadId]?.status === "idle" &&
-      !row.element.contains(focus) &&
-      !row.element.matches(
-        '[aria-busy="true"],[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-pinned="true"]',
-      ) &&
-      !row.element.querySelector('[aria-busy="true"],[role="progressbar"]');
-    plans.set(row.key, hide ? { kind: "hidden", rootId } : PLAIN);
-  }
-}
-
 export function activate(
   api: DesktopExtensionApiV1,
   options: SidebarThreadTreeOptions = {},
@@ -307,16 +259,14 @@ export function activate(
             return null;
           }
         })();
-  const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
 
   let disposed = false;
   interface RemoteWatch {
     stop: () => void;
-    tree: History | null;
+    tree: RemoteTree | null;
     unread: ReadonlyMap<string, boolean>;
     tracker: ReturnType<typeof createUnreadTracker>;
   }
-  let remoteObserver: MutationObserver | undefined;
   function newRemoteWatch(host: string): RemoteWatch {
     const entry: RemoteWatch = {
       stop: () => {},
@@ -336,7 +286,7 @@ export function activate(
     };
     return entry;
   }
-  const historyIds = new Map<string, { host: string; id: string }>();
+  const remoteThreadIds = new Map<string, { host: string; id: string }>();
   const remoteWatches = new Map<string, RemoteWatch>();
   function reconcileRemoteRows(rows: readonly DesktopSidebarRow[]) {
     const watch = api.threads.watchHostTree;
@@ -352,34 +302,6 @@ export function activate(
         entry.tracker.clear();
         entry.stop();
       }
-    if (hosts.size && !remoteObserver && view.MutationObserver) {
-      remoteObserver = new view.MutationObserver((changes) => {
-        if (changes.some(({ target }) => target instanceof view.Element && hostsInSidebar(target)))
-          scheduleApply();
-      });
-      remoteObserver.observe(root.documentElement, {
-        subtree: true,
-        attributes: true,
-        attributeFilter: [
-          "aria-busy",
-          "data-app-action-sidebar-thread-host-id",
-          "data-app-action-sidebar-thread-id",
-          "data-app-action-sidebar-thread-selected",
-          "data-app-action-sidebar-thread-pinned",
-        ],
-      });
-    } else if (!hosts.size && remoteObserver) {
-      remoteObserver.disconnect();
-      remoteObserver = undefined;
-    }
-    function hostsInSidebar(el: Element) {
-      const row = el.closest("[data-app-action-sidebar-thread-row]");
-      return (
-        !!row &&
-        (remoteWatches.has(row.getAttribute("data-app-action-sidebar-thread-host-id") ?? "") ||
-          observedRows.some((r) => r.element === row && r.hostId && remoteWatches.has(r.hostId)))
-      );
-    }
     for (const host of hosts) {
       if (remoteWatches.has(host)) continue;
       const entry = newRemoteWatch(host);
@@ -387,20 +309,19 @@ export function activate(
       try {
         entry.stop = watch(host, (value) => {
           if (disposed || api.signal.aborted || remoteWatches.get(host) !== entry) return;
-          entry.tree = value ? liveHistory(host, value) : null;
+          entry.tree = value ? remoteTreeFromSnapshot(host, value) : null;
           if (!value) entry.tracker.clear();
-
           apply();
         });
       } catch {
         remoteWatches.delete(host);
+        entry.tracker.clear();
       }
     }
   }
   const releaseRemoteWatches = () => {
     const entries = [...remoteWatches.values()];
     remoteWatches.clear();
-    remoteObserver?.disconnect();
     for (const entry of entries) {
       entry.tracker.clear();
       entry.stop();
@@ -412,14 +333,21 @@ export function activate(
   const externalLinks = new Map<string, ThreadLinksV1>();
   /** Merged context handoffs of the latest tree and external links. */
   let handoffs: MergedHandoffSnapshot = EMPTY_MERGED_HANDOFFS;
-  /** Handoff chains whose middle Threads are expanded, kept in memory only. */
-  const expandedHandoffs = new Set<string>();
-  /** The open Thread that auto-expanded each foldable handoff chain, so manual collapse sticks. */
-  const autoExpandedHandoffs = new Map<string, string>();
+  /** The handoff chains the user expanded, remembered when Desktop opens again. */
+  const rememberedFolds = readIds(storage, SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY);
+  /**
+   * The handoff chains expanded only to show the open Thread, for this window: it is one of their
+   * older Threads, or in the tree of one.
+   */
+  const revealedFolds = new Set<string>();
+  /** The open Thread each chain was last expanded for, so the user can fold it again meanwhile. */
+  const foldsRevealedFor = new Map<string, string>();
+  const isFoldExpanded = (chainKey: string): boolean =>
+    rememberedFolds.has(chainKey) || revealedFolds.has(chainKey);
   /** Delegation times of the latest snapshot, by child Thread; none before codexhost reports them. */
   let delegationTimes: ReadonlyMap<string, number> = new Map();
   /** The Threads the user expanded, remembered when Desktop opens again. */
-  const remembered = readExpanded(storage);
+  const remembered = readIds(storage, SIDEBAR_THREAD_TREE_EXPANDED_KEY);
   /**
    * The Threads expanded only to show the open Thread. They hold for this window and are never
    * saved, so the sidebar does not stay expanded wherever the user has looked.
@@ -430,7 +358,7 @@ export function activate(
   /** The open Thread whose ancestors were already expanded for it. */
   let expandedForThreadId: string | null = null;
   /** The Threads of the latest pass, as the tree was laid out from them. */
-  let displayedParents: Readonly<Record<string,string>> = {};
+  let displayedParents: Readonly<Record<string, string>> = {};
   let laidOut: ReadonlyMap<string, SidebarThreadTreeThread> = new Map();
   let applyScheduled = false;
   let rafId: number | undefined;
@@ -443,12 +371,24 @@ export function activate(
   let pathColor: PathColor = "neutral";
   let stopSettings: (() => void) | null = null;
   let stopThreadLinks: (() => void) | null = null;
+  let stopPresentation: (() => void) | undefined;
 
   const saveExpanded = (): void => {
     try {
       storage?.setItem(
         SIDEBAR_THREAD_TREE_EXPANDED_KEY,
         JSON.stringify([...remembered].slice(-MAX_REMEMBERED_EXPANDED)),
+      );
+    } catch {
+      // The choice still holds for this window.
+    }
+  };
+
+  const saveFolds = (): void => {
+    try {
+      storage?.setItem(
+        SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY,
+        JSON.stringify([...rememberedFolds].slice(-SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS)),
       );
     } catch {
       // The choice still holds for this window.
@@ -496,8 +436,8 @@ export function activate(
   };
 
   const navigate = (threadId: string): void => {
-    if (isHistoryKey(threadId)) {
-      const ref = historyIds.get(threadId);
+    if (isRemoteThreadKey(threadId)) {
+      const ref = remoteThreadIds.get(threadId);
       if (ref)
         void api.navigate.openThread(ref.id, { hostId: ref.host }).catch((err) => {
           if (!api.signal.aborted) console.warn("Unable to open remote Thread", err);
@@ -542,14 +482,15 @@ export function activate(
         continue;
       const raw = row.threadId.replace(/^local:/u, "");
       if (row.isLocal) active.add(raw);
-      else if (row.hostId && matchesHistoryRow(row, row.hostId, raw))
-        active.add(historyKey(row.hostId, raw));
+      else if (row.hostId && matchesRemoteThreadRow(row, row.hostId, raw))
+        active.add(remoteThreadKey(row.hostId, raw));
     }
     const composers = composerThreadIds();
     if (composers.size === 1) {
       const raw = [...composers][0]!.replace(/^local:/u, "");
       const matches = [...active].filter(
-        (id) => id === raw || [...remoteWatches.keys()].some((host) => historyKey(host, raw) === id),
+        (id) =>
+          id === raw || [...remoteWatches.keys()].some((host) => remoteThreadKey(host, raw) === id),
       );
       if (matches.length === 1) return matches[0]!;
       if (matches.length > 1) return null;
@@ -569,11 +510,12 @@ export function activate(
         sameId.some((row) => row.isLocal || row.hostId !== host)
       )
         return null;
-      return historyKey(host, raw);
+      return remoteThreadKey(host, raw);
     }
     if (active.size === 1) return [...active][0]!;
     return null;
   };
+
   const cancelScheduledApply = (): void => {
     if (!applyScheduled) return;
     applyScheduled = false;
@@ -621,19 +563,21 @@ export function activate(
   /** Each Thread's mounted Desktop rows, as of the latest pass. */
   let nativeRows = new Map<string, HTMLElement[]>();
   const nativeRow = (threadId: string, source?: Element): HTMLElement | null => {
-    if (isHistoryKey(threadId)) {
-      const ref = historyIds.get(threadId);
+    if (isRemoteThreadKey(threadId)) {
+      const ref = remoteThreadIds.get(threadId);
       if (!ref) return null;
-      const {host,id}=ref;
-      const matches = observedRows.filter((row) =>
-        matchesHistoryRow(row, host, id),
+      const { host, id } = ref;
+      const matches = observedRows.filter((row) => matchesRemoteThreadRow(row, host, id));
+      const list = source?.closest('[role="listitem"]')?.parentElement;
+      return (
+        (list &&
+          matches.find((row) => row.element.closest('[role="listitem"]')?.parentElement === list)
+            ?.element) ||
+        matches[0]?.element ||
+        null
       );
-      const list=source?.closest('[role="listitem"]')?.parentElement;
-      return (list && matches.find(row=>row.element.closest('[role="listitem"]')?.parentElement===list)?.element) || matches[0]?.element || null;
     }
-    return (
-      nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null
-    );
+    return nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null;
   };
 
   /** Desktop's menu button for `threadId`, once the main view shows that Thread alone. */
@@ -659,7 +603,7 @@ export function activate(
    * user asks for another menu meanwhile, nothing opens, so the menu never acts on another Thread.
    */
   const openMenu = (threadId: string): void => {
-    if (disposed || api.signal.aborted || isHistoryKey(threadId)) return;
+    if (disposed || api.signal.aborted || isRemoteThreadKey(threadId)) return;
     const request = (menuRequest += 1);
     const current = (): boolean => !disposed && !api.signal.aborted && request === menuRequest;
     void (async () => {
@@ -691,11 +635,29 @@ export function activate(
     });
   };
 
-  const toggleHandoff = (chainKey: string): void => {
+  /**
+   * Folds or unfolds the older Threads of a handoff chain. What the user expands is remembered, a
+   * chain expanded for the open Thread included once it is folded and expanded again by hand; what
+   * the user folds is no longer expanded either way.
+   */
+  const toggleHandoff = (chainKey: string, source: Element): void => {
     if (disposed || api.signal.aborted) return;
-    if (expandedHandoffs.has(chainKey)) expandedHandoffs.delete(chainKey);
-    else expandedHandoffs.add(chainKey);
+    const item = source.closest<HTMLElement>('[role="listitem"]');
+    const motion = item ? captureSidebarThreadTreeMotion(item) : null;
+    if (isFoldExpanded(chainKey)) {
+      rememberedFolds.delete(chainKey);
+      revealedFolds.delete(chainKey);
+    } else {
+      // Added last, so the latest choices are the ones remembered.
+      rememberedFolds.add(chainKey);
+    }
+    saveFolds();
     apply();
+    if (motion) {
+      playSidebarThreadTreeMotion(motion, (overlay, viewport) =>
+        api.dom.mount(overlay, viewport, "append"),
+      );
+    }
   };
 
   // A row press only opens: on the Web it also folds the open Thread, but on Desktop the first
@@ -705,7 +667,7 @@ export function activate(
     open: navigate,
     native: nativeRow,
     menu: openMenu,
-    canOpenHeaderMenu: id => !isHistoryKey(id),
+    canOpenHeaderMenu: (id) => !isRemoteThreadKey(id),
     toggleHandoff,
   };
 
@@ -724,43 +686,55 @@ export function activate(
     let parents: Readonly<Record<string, string>> = snapshot?.parents ?? {};
     const nodes: Record<string, ThreadTreeNode> = { ...snapshot?.nodes };
     const { mounted, sharedItems } = localMountedRows();
-    const sources = [...remoteWatches.values()].flatMap(entry => entry.tree ? [entry.tree] : []);
-    const remoteOrder=new Map<string,number>();
-    historyIds.clear();
-    for (const history of sources) {
-      const remote = projectHistory(
-        history,
-        observedRows,
-        (row) => {
-          const item = row.element.closest<HTMLElement>('[role="listitem"]');
-          return (
-            !!item &&
-            item !== row.element &&
-            !sharedItems.has(item) &&
-            isRowListVisible(row.element) &&
-            canRenderSidebarThreadTree(row.element)
-          );
-        },
-      );
-      const entry=remoteWatches.get(history.hostId);
-      if(entry) entry.tracker.set([...remote.rawIds.values()]);
+    const visibilityByList = new Map<HTMLElement, boolean>();
+    const isRowListVisible = (row: HTMLElement): boolean => {
+      if (options.isRowListVisible) return options.isRowListVisible(row);
+      const list = row.closest('[role="listitem"]')?.parentElement;
+      if (!list) return false;
+      let visible = visibilityByList.get(list);
+      if (visible === undefined) {
+        visible = defaultIsListVisible(list);
+        visibilityByList.set(list, visible);
+      }
+      return visible;
+    };
+    const sources = [...remoteWatches.values()].flatMap((entry) =>
+      entry.tree ? [entry.tree] : [],
+    );
+    const remoteOrder = new Map<string, number>();
+    remoteThreadIds.clear();
+    for (const remoteTree of sources) {
+      const remote = projectRemoteTree(remoteTree, observedRows, (row) => {
+        const item = row.element.closest<HTMLElement>('[role="listitem"]');
+        return (
+          !!item &&
+          item !== row.element &&
+          !sharedItems.has(item) &&
+          isRowListVisible(row.element) &&
+          canRenderSidebarThreadTree(row.element)
+        );
+      });
+      const entry = remoteWatches.get(remoteTree.hostId);
+      if (entry) entry.tracker.set([...remote.rawIds.values()]);
       mounted.push(...remote.mounted);
       parents = { ...parents, ...remote.parents };
       for (const [key, id] of remote.rawIds) {
-        historyIds.set(key, { host: history.hostId, id });
-        const order=history.times.get(id); if(order!==undefined) remoteOrder.set(key,order);
-        const node = history.nodes[id];
+        remoteThreadIds.set(key, { host: remoteTree.hostId, id });
+        const order = remoteTree.times.get(id);
+        if (order !== undefined) remoteOrder.set(key, order);
+        const node = remoteTree.nodes[id];
         if (node) nodes[key] = node;
-
       }
     }
     const rows = byThread(mounted);
     nativeRows = rows;
     const sampledIcons = collectSampledIcons(observedRows);
 
-    const unreadOf=(id:string)=>{
-      const ref=historyIds.get(id);
-      return ref ? remoteWatches.get(ref.host)?.unread.get(ref.id)===true : unread.get(id)===true;
+    const unreadOf = (id: string) => {
+      const ref = remoteThreadIds.get(id);
+      return ref
+        ? remoteWatches.get(ref.host)?.unread.get(ref.id) === true
+        : unread.get(id) === true;
     };
     const current = openThreadId();
     // Opening a Thread expands its ancestors once; they can be collapsed again afterwards.
@@ -808,7 +782,9 @@ export function activate(
         archived: node.archived,
         deleted: corroborated.has(threadId) ? false : isDeleted(threadId, node, rows),
         // The newest delegation first; Threads without a delegation time keep their id order.
-        order: historyIds.has(threadId) ? remoteOrder.get(threadId) ?? -1 : delegationOrder(delegationTimes, threadId),
+        order: remoteThreadIds.has(threadId)
+          ? (remoteOrder.get(threadId) ?? -1)
+          : delegationOrder(delegationTimes, threadId),
         unread: unreadOf(threadId),
       });
     }
@@ -828,12 +804,30 @@ export function activate(
     const way = new Set(
       current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current),
     );
+    // Opening an older Thread of a handoff chain, or a Thread in its tree, expands the chain for
+    // this window, once: the user can fold it again while that Thread stays open, and it stays
+    // expanded after another Thread opens, so rows never move under the pointer.
+    for (const chain of sidebarThreadTreeHandoffChains({
+      parents,
+      threads,
+      handoffs: handoffs.links,
+    })) {
+      const chainKey = handoffChainKey(chain);
+      if (current === null || !chain.slice(1).some((threadId) => way.has(threadId))) {
+        foldsRevealedFor.delete(chainKey);
+        continue;
+      }
+      if (foldsRevealedFor.get(chainKey) === current) continue;
+      foldsRevealedFor.set(chainKey, current);
+      if (!isFoldExpanded(chainKey)) revealedFolds.add(chainKey);
+    }
     const plans = planSidebarThreadTree({
       parents,
       threads,
       rows: planned,
       expanded: isExpanded,
       handoffs: handoffs.links,
+      handoffExpanded: isFoldExpanded,
     });
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
     // nothing may be hidden for it there.
@@ -859,6 +853,7 @@ export function activate(
         signature: `${harnessId}|${name}|${iconSignature(sampled, iconUrl)}`,
       };
     };
+
     const nativeTitle = (threadId: string): string | undefined =>
       rows.get(threadId)?.[0]?.getAttribute(TITLE_ATTRIBUTE)?.trim() || undefined;
     /** The agent codexhost marks on a Thread's Desktop row. */
@@ -873,7 +868,7 @@ export function activate(
       const fallback =
         !node && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
       const harnessId = node?.harnessId ?? fallback?.agent ?? nativeAgent(threadId) ?? "codex";
-      const harness = harnessInfo(harnessId, historyIds.get(threadId)?.host ?? "local");
+      const harness = harnessInfo(harnessId, remoteThreadIds.get(threadId)?.host ?? "local");
       const describedTitle = node
         ? node.title?.trim() || undefined
         : fallback?.title?.trim() || undefined;
@@ -897,58 +892,31 @@ export function activate(
           : { unread: { threadId: firstUnread, title: display(firstUnread).title } }),
       };
     };
-    const seenFoldKeys = new Set<string>();
-    const foldStateOf = (
-      tree: SidebarThreadTreeRoot,
-      handoff: readonly SidebarThreadTreeRoot[],
-    ): { chainKey: string; expanded: boolean } | undefined => {
-      if (handoff.length === 0 || !isHandoffChainFoldable(handoff.length + 1)) return undefined;
-      const chainIds = [tree.threadId, ...handoff.map((unit) => unit.threadId)];
-      const chainKey = handoffChainKey(chainIds);
-      if (!seenFoldKeys.has(chainKey)) {
-        seenFoldKeys.add(chainKey);
-        const middleIds = chainIds.slice(1, -1);
-        const openInMiddle =
-          current !== null && middleIds.some((id) => id === current || way.has(id));
-        if (openInMiddle) {
-          if (autoExpandedHandoffs.get(chainKey) !== current) {
-            autoExpandedHandoffs.set(chainKey, current);
-            expandedHandoffs.add(chainKey);
-          }
-        } else {
-          autoExpandedHandoffs.delete(chainKey);
-        }
-      }
-      return { chainKey, expanded: expandedHandoffs.has(chainKey) };
-    };
     const viewOf = (
       tree: SidebarThreadTreeRoot,
       handoff: readonly SidebarThreadTreeRoot[] = [],
-    ): SidebarThreadTreeView => {
-      const handoffFold = foldStateOf(tree, handoff);
-      return {
-        ...tree,
-        nodes: tree.nodes.map((node) => ({
-          ...node,
-          ...display(node.threadId),
-          opens: opensOf(node.activity),
-        })),
-        root: display(tree.threadId),
-        opens: opensOf(tree.activity),
-        ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
-        ...(handoffFold ? { handoffFold } : {}),
-      };
-    };
+      handoffFold?: SidebarThreadTreeHandoffFold,
+    ): SidebarThreadTreeView => ({
+      ...tree,
+      nodes: tree.nodes.map((node) => ({
+        ...node,
+        ...display(node.threadId),
+        opens: opensOf(node.activity),
+      })),
+      root: display(tree.threadId),
+      opens: opensOf(tree.activity),
+      ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
+      ...(handoff.length > 0 && handoffFold ? { handoffFold } : {}),
+    });
     const locale = detectLocale(root);
     const labels = sidebarThreadTreeLabels(locale);
 
-    preferProjectTree(planned, plans, nodes, root.activeElement);
     const resolved = planned.map((row) => {
       const plan = plans.get(row.key) ?? PLAIN;
       // Keep the native monitoring row available until the remote owner confirms idle.
       const keepNative =
         plan.kind === "hidden" &&
-        isHistoryKey(row.threadId) &&
+        isRemoteThreadKey(row.threadId) &&
         (nodes[row.threadId]?.status !== "idle" ||
           row.element.contains(root.activeElement) ||
           row.element.matches(
@@ -976,7 +944,14 @@ export function activate(
         setSidebarThreadTreeRowHidden(api, row.element, false);
         const render =
           plan.kind === "root" ? renderSidebarThreadTreeRoot : renderSidebarThreadTreeVirtual;
-        render(api, row.element, viewOf(plan.tree, plan.handoff), labels, handlers, locale);
+        render(
+          api,
+          row.element,
+          viewOf(plan.tree, plan.handoff, plan.handoffFold),
+          labels,
+          handlers,
+          locale,
+        );
         continue;
       }
       clearSidebarThreadTreeRow(api, row.element);
@@ -993,7 +968,7 @@ export function activate(
       setSidebarThreadTreeRowHidden(api, previous, false);
     }
     lastTouchedRows = touched;
-
+    syncObserverScope();
   };
 
   const scheduleApply = (): void => {
@@ -1009,66 +984,255 @@ export function activate(
     }
   };
 
+  const REMOTE_ROW_ATTRIBUTES = [
+    "aria-busy",
+    "data-app-action-sidebar-thread-host-id",
+    "data-app-action-sidebar-thread-id",
+    "data-app-action-sidebar-thread-selected",
+    "data-app-action-sidebar-thread-pinned",
+  ];
+  const SIDEBAR_ATTRIBUTE_FILTER = [
+    ACTIVE_ATTRIBUTE,
+    TITLE_ATTRIBUTE,
+    AGENT_ICON_ATTRIBUTE,
+    "data-app-action-sidebar-project-collapsed",
+    "data-app-action-sidebar-section-collapsed",
+  ];
+  const FALLBACK_ATTRIBUTE_FILTER = [...SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
+
+  const isSidebarMutationRelevant = (mutation: MutationRecord, attached: boolean): boolean => {
+    const target =
+      mutation.target instanceof view.Element ? mutation.target : mutation.target.parentElement;
+    if (!target) return false;
+    // The module's own nodes must not start another pass.
+    if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) return false;
+    if (mutation.attributeName && REMOTE_ROW_ATTRIBUTES.includes(mutation.attributeName)) {
+      const row = target.closest("[data-app-action-sidebar-thread-row]");
+      if (!row) return false;
+      const host = row.getAttribute("data-app-action-sidebar-thread-host-id");
+      // A recycled row may have a new DOM Host before observeRows publishes its new identity.
+      return (
+        (host !== null && remoteWatches.has(host)) ||
+        observedRows.some(
+          (entry) => entry.element === row && entry.hostId && remoteWatches.has(entry.hostId),
+        )
+      );
+    }
+    if (!attached) {
+      if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) return true;
+      const touchesSidebar =
+        target.closest(SIDEBAR_SELECTOR) !== null ||
+        target.closest('[role="listitem"]') !== null ||
+        [...mutation.addedNodes, ...mutation.removedNodes].some(
+          (node) =>
+            node instanceof view.Element &&
+            !node.matches(SIDEBAR_TREE_OWNED_SELECTOR) &&
+            (node.matches(WATCHED_SELECTOR) || node.querySelector(WATCHED_SELECTOR) !== null),
+        );
+      if (!touchesSidebar) return false;
+    }
+    if (
+      mutation.type === "childList" &&
+      [...mutation.addedNodes, ...mutation.removedNodes].every(
+        (node) => node instanceof view.Element && node.matches(SIDEBAR_TREE_OWNED_SELECTOR),
+      )
+    )
+      return false;
+    return true;
+  };
+
   const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
-  const observer = ObserverCtor
+  let observedSidebar: Element | null = null;
+  let observedSidebarParent: Element | null = null;
+  let observingRemoteRows = false;
+  let trackedComposers: Element[] = [];
+  let composerAncestors = new Set<Element>();
+
+  const collectAncestors = (element: Element, into: Set<Element>): void => {
+    for (let parent = element.parentElement; parent; parent = parent.parentElement)
+      into.add(parent);
+  };
+
+  const sidebarObserver = ObserverCtor
     ? new ObserverCtor((mutations) => {
         if (disposed || api.signal.aborted) return;
-        for (const mutation of mutations) {
-          const target =
-            mutation.target instanceof view.Element
-              ? mutation.target
-              : mutation.target.parentElement;
-          if (!target) continue;
-          // The module's own nodes must not start another pass.
-          if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) continue;
-          if (
-            mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE ||
-            (mutation.attributeName &&
-              VIEW_STATE_ATTRIBUTES.includes(mutation.attributeName) &&
-              (target.matches(COMPOSER_SELECTOR) || target.querySelector(COMPOSER_SELECTOR)))
-          ) {
+        if (observedSidebar === null) {
+          if (root.querySelector(SIDEBAR_SELECTOR)) {
+            bindObservers();
             scheduleApply();
             return;
           }
-          const touchesSidebar =
-            target.closest(SIDEBAR_SELECTOR) !== null ||
-            target.closest('[role="listitem"]') !== null ||
-            [...mutation.addedNodes, ...mutation.removedNodes].some(
-              (node) =>
-                node instanceof view.Element &&
-                !node.matches(SIDEBAR_TREE_OWNED_SELECTOR) &&
-                (node.matches(WATCHED_SELECTOR) || node.querySelector(WATCHED_SELECTOR) !== null),
-            );
-          if (!touchesSidebar) continue;
-          if (
-            mutation.type === "childList" &&
-            [...mutation.addedNodes, ...mutation.removedNodes].every(
-              (node) => node instanceof view.Element && node.matches(SIDEBAR_TREE_OWNED_SELECTOR),
-            )
-          )
-            continue;
+          if (mutations.some((m) => isSidebarMutationRelevant(m, false))) scheduleApply();
+          return;
+        }
+        if (mutations.some((m) => isSidebarMutationRelevant(m, true))) scheduleApply();
+      })
+    : null;
+
+  // Watches only `[data-above-composer-conversation-id]` attribute changes (no childList), so
+  // streaming DOM mutations in the conversation pane never invoke this observer.
+  const composerAttrObserver = ObserverCtor
+    ? new ObserverCtor(() => {
+        if (disposed || api.signal.aborted) return;
+        if (observedSidebar) bindLifecycle();
+        scheduleApply();
+      })
+    : null;
+
+  // Non-subtree (`subtree: false`) lifecycle observer on ancestors of the sidebar scroll container
+  // and any mounted composer portals: catches sidebar or composer unmount/remount without ever
+  // firing on conversation transcript streaming.
+  const lifecycleObserver = ObserverCtor
+    ? new ObserverCtor((mutations) => {
+        if (disposed || api.signal.aborted) return;
+        if (
+          !observedSidebar ||
+          !observedSidebar.isConnected ||
+          !observedSidebar.matches(SIDEBAR_SELECTOR) ||
+          observedSidebar.parentElement !== observedSidebarParent
+        ) {
+          bindObservers();
           scheduleApply();
           return;
+        }
+        if (
+          mutations.some(
+            ({ attributeName }) => attributeName && VIEW_STATE_ATTRIBUTES.includes(attributeName),
+          )
+        )
+          scheduleApply();
+        const composerDisconnected = trackedComposers.some(
+          (portal) => !portal.isConnected || !portal.hasAttribute(COMPOSER_THREAD_ATTRIBUTE),
+        );
+        const composerAddedOrViewChanged = mutations.some((mutation) => {
+          if (mutation.type !== "childList") return false;
+          for (const node of mutation.addedNodes) {
+            if (node instanceof view.Element && node.hasAttribute(COMPOSER_THREAD_ATTRIBUTE))
+              return true;
+          }
+          return (
+            mutation.target instanceof view.Element &&
+            mutation.target !== root.body &&
+            mutation.target !== root.documentElement &&
+            composerAncestors.has(mutation.target)
+          );
+        });
+        if (composerDisconnected || composerAddedOrViewChanged) {
+          bindLifecycle();
+          scheduleApply();
         }
       })
     : null;
 
-  observer?.observe(root.documentElement, {
-    attributes: true,
-    attributeFilter: [
-      ACTIVE_ATTRIBUTE,
-      TITLE_ATTRIBUTE,
-      COMPOSER_THREAD_ATTRIBUTE,
-      ...VIEW_STATE_ATTRIBUTES,
-      AGENT_ICON_ATTRIBUTE,
-      "data-app-action-sidebar-project-collapsed",
-      "data-app-action-sidebar-section-collapsed",
-    ],
-    childList: true,
-    subtree: true,
-  });
+  const bindLifecycle = (): void => {
+    lifecycleObserver?.disconnect();
+    trackedComposers = [];
+    composerAncestors = new Set<Element>();
+    if (!lifecycleObserver || !observedSidebar) return;
 
-  const stopUnreadWatches=localUnread.clear;
+    const watched = new Set<Element>();
+    collectAncestors(observedSidebar, watched);
+    trackedComposers = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
+    for (const portal of trackedComposers) {
+      collectAncestors(portal, composerAncestors);
+      for (const ancestor of composerAncestors) watched.add(ancestor);
+    }
+    lifecycleObserver.observe(observedSidebar, {
+      attributes: true,
+      attributeFilter: ["data-app-action-sidebar-scroll"],
+      subtree: false,
+    });
+    for (const ancestor of watched) {
+      const isComposerContainer =
+        composerAncestors.has(ancestor) &&
+        ancestor !== root.body &&
+        ancestor !== root.documentElement;
+      lifecycleObserver.observe(ancestor, {
+        childList: true,
+        subtree: false,
+        ...(isComposerContainer ? { attributeFilter: VIEW_STATE_ATTRIBUTES } : {}),
+      });
+    }
+    for (const portal of trackedComposers)
+      lifecycleObserver.observe(portal, { attributeFilter: VIEW_STATE_ATTRIBUTES });
+  };
+
+  const bindObservers = (): void => {
+    sidebarObserver?.disconnect();
+    composerAttrObserver?.disconnect();
+    lifecycleObserver?.disconnect();
+    trackedComposers = [];
+    composerAncestors = new Set<Element>();
+    if (!sidebarObserver) return;
+
+    const sidebar = root.querySelector(SIDEBAR_SELECTOR);
+    if (sidebar) {
+      observedSidebar = sidebar;
+      observedSidebarParent = sidebar.parentElement;
+      observingRemoteRows = remoteWatches.size > 0;
+      sidebarObserver.observe(sidebar, {
+        attributes: true,
+        attributeFilter: observingRemoteRows
+          ? [...SIDEBAR_ATTRIBUTE_FILTER, ...REMOTE_ROW_ATTRIBUTES]
+          : SIDEBAR_ATTRIBUTE_FILTER,
+        childList: true,
+        subtree: true,
+      });
+      composerAttrObserver?.observe(root.documentElement, {
+        attributes: true,
+        attributeFilter: [COMPOSER_THREAD_ATTRIBUTE],
+        subtree: true,
+      });
+      bindLifecycle();
+    } else {
+      observedSidebar = null;
+      observedSidebarParent = null;
+      sidebarObserver.observe(root.documentElement, {
+        attributes: true,
+        attributeFilter: FALLBACK_ATTRIBUTE_FILTER,
+        childList: true,
+        subtree: true,
+      });
+    }
+  };
+
+  const syncObserverScope = (): void => {
+    if (disposed || api.signal.aborted || !sidebarObserver) return;
+    if (observedSidebar === null) {
+      if (root.querySelector(SIDEBAR_SELECTOR)) bindObservers();
+      return;
+    }
+    if (
+      !observedSidebar.isConnected ||
+      !observedSidebar.matches(SIDEBAR_SELECTOR) ||
+      observedSidebar.parentElement !== observedSidebarParent ||
+      observingRemoteRows !== remoteWatches.size > 0
+    ) {
+      bindObservers();
+      return;
+    }
+    const portals = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
+    if (
+      portals.length !== trackedComposers.length ||
+      portals.some((portal, index) => portal !== trackedComposers[index])
+    ) {
+      bindLifecycle();
+    }
+  };
+
+  const disconnectObservers = (): void => {
+    sidebarObserver?.disconnect();
+    composerAttrObserver?.disconnect();
+    lifecycleObserver?.disconnect();
+    observedSidebar = null;
+    observedSidebarParent = null;
+    trackedComposers = [];
+    composerAncestors = new Set<Element>();
+  };
+
+  bindObservers();
+
+  const stopUnreadWatches = localUnread.clear;
 
   const showPathColor = (color: PathColor): void => {
     if (disposed || api.signal.aborted || color === pathColor) return;
@@ -1085,15 +1249,11 @@ export function activate(
     const storage = (api as { readonly storage?: Partial<DesktopExtensionStorageApi> }).storage;
     if (typeof storage?.get !== "function" || typeof storage.onChange !== "function") return;
     // A save reported while the settings are still being read is newer than what they return.
-    const applySettings = (values: Record<string, unknown>) => {
-      showPathColor(pathColorOf(values));
-      scheduleApply();
-    };
     let saved = false;
     try {
       stopSettings = storage.onChange((values) => {
         saved = true;
-        applySettings(values);
+        showPathColor(pathColorOf(values));
       });
     } catch (error) {
       if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
@@ -1106,7 +1266,7 @@ export function activate(
     }
     reading.then(
       (values) => {
-        if (!saved) applySettings(values);
+        if (!saved) showPathColor(pathColorOf(values));
       },
       (error: unknown) => {
         if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
@@ -1133,36 +1293,57 @@ export function activate(
   };
 
   api.track(releaseRemoteWatches);
+  const stopPresentationWatch = (): void => {
+    const stop = stopPresentation;
+    stopPresentation = undefined;
+    try {
+      stop?.();
+    } catch {
+      // The host reclaims the listener on unload.
+    }
+  };
+
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
+    stopPresentationWatch();
     releaseRemoteWatches();
     cancelScheduledApply();
     stopUnreadWatches();
     stopSettingsWatch();
     stopThreadLinksWatch();
-    observer?.disconnect();
+    disconnectObservers();
     clearSidebarThreadTree(api, root);
     lastTouchedRows.clear();
   };
 
   api.track(() => {
+    stopPresentationWatch();
+    releaseRemoteWatches();
     cancelScheduledApply();
     stopUnreadWatches();
     stopSettingsWatch();
     stopThreadLinksWatch();
-    observer?.disconnect();
+    disconnectObservers();
     cancelSidebarThreadTreeMotion();
   });
 
-  const onFocusChange=(event:Event)=>{
-    if (remoteWatches.size && event.target instanceof view.Element &&
-        event.target.closest("[data-app-action-sidebar-thread-row]")) scheduleApply();
+  const onFocusChange = (event: Event) => {
+    if (remoteWatches.size === 0 || !(event.target instanceof view.Element)) return;
+    const row = event.target.closest("[data-app-action-sidebar-thread-row]");
+    const host = row?.getAttribute("data-app-action-sidebar-thread-host-id");
+    if (host && remoteWatches.has(host)) scheduleApply();
   };
-  root.addEventListener("focusin",onFocusChange); root.addEventListener("focusout",onFocusChange);
-  api.track(()=>{root.removeEventListener("focusin",onFocusChange);root.removeEventListener("focusout",onFocusChange);});
+  root.addEventListener("focusin", onFocusChange);
+  root.addEventListener("focusout", onFocusChange);
+  api.track(() => {
+    root.removeEventListener("focusin", onFocusChange);
+    root.removeEventListener("focusout", onFocusChange);
+  });
   mountSidebarThreadTreePathColors(api, root);
-  api.harnesses.onChange?.((host)=>{ if(host==="local" || remoteWatches.has(host)) scheduleApply(); });
+  stopPresentation = api.harnesses.onChange?.((host) => {
+    if (host === "local" || remoteWatches.has(host)) scheduleApply();
+  });
   watchSettings();
   if (!disposed && !api.signal.aborted) {
     stopThreadLinks = subscribeThreadLinks(root, (next) => {
