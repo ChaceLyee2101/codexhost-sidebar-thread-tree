@@ -242,6 +242,64 @@ function sameUnread(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<strin
   return true;
 }
 
+/** A recent child can serve as a virtual parent only when the project is not already showing that tree. */
+function preferProjectTree(
+  rows: readonly (MountedRow & SidebarThreadTreeRowInput & { renderable: boolean })[],
+  plans: Map<string, SidebarThreadTreeRowPlan>,
+  nodes: Readonly<Record<string, ThreadTreeNode>>,
+  focus: Element | null,
+): void {
+  const projectChildren = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (
+      plan?.kind !== "root" ||
+      plan.handoff?.length ||
+      !row.renderable ||
+      !row.element.closest("[data-app-action-sidebar-project-list-id]") ||
+      row.element.closest('[hidden],[inert],[aria-hidden="true"]')
+    )
+      continue;
+    let children = projectChildren.get(plan.tree.threadId);
+    if (!children) projectChildren.set(plan.tree.threadId, (children = new Set()));
+    for (const node of plan.tree.nodes) children.add(node.threadId);
+  }
+  if (!projectChildren.size) return;
+  const duplicates = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (
+      plan?.kind !== "virtual" ||
+      plan.handoff?.length ||
+      row.element.closest("[data-app-action-sidebar-project-list-id]") ||
+      row.element
+        .closest("[data-sidebar-project-container-id]")
+        ?.getAttribute("data-sidebar-project-container-id") !== "chats"
+    )
+      continue;
+    const drawn = projectChildren.get(plan.tree.threadId);
+    if (drawn) duplicates.set(row.list + ":" + plan.tree.threadId, drawn);
+  }
+  if (!duplicates.size) return;
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (plan?.kind !== "virtual" && plan?.kind !== "hidden") continue;
+    const rootId = plan.kind === "virtual" ? plan.tree.threadId : plan.rootId;
+    const drawn = duplicates.get(row.list + ":" + rootId);
+    if (!drawn) continue;
+    const hide =
+      row.renderable &&
+      drawn.has(row.threadId) &&
+      nodes[row.threadId]?.status === "idle" &&
+      !row.element.contains(focus) &&
+      !row.element.matches(
+        '[aria-busy="true"],[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-pinned="true"]',
+      ) &&
+      !row.element.querySelector('[aria-busy="true"],[role="progressbar"]');
+    plans.set(row.key, hide ? { kind: "hidden", rootId } : PLAIN);
+  }
+}
+
 export function activate(
   api: DesktopExtensionApiV1,
   options: SidebarThreadTreeOptions = {},
@@ -796,6 +854,7 @@ export function activate(
     const locale = detectLocale(root);
     const labels = sidebarThreadTreeLabels(locale);
 
+    preferProjectTree(planned, plans, nodes, root.activeElement);
     const resolved = planned.map((row) => {
       const plan = plans.get(row.key) ?? PLAIN;
       return !row.renderable ||
